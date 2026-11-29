@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { client, getServerConfig, saveServerConfig } from '../api/client';
+import { buildPairingUrl, client, getServerConfig, saveServerConfig } from '../api/client';
 import type { Connector, ImportanceRule, UserProfile } from '../types';
 import { formatLocalTime } from './MessageDetail';
 
@@ -216,6 +216,23 @@ export const SettingsView: React.FC<Props> = ({
           </button>
         </form>
         {connFeedback && <div className="small muted">{connFeedback}</div>}
+        {serverUrl && (
+          <div className="row-between" style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+            <span className="tiny muted">
+              スマホ（iPhone）では下のリンクを開くだけでURL・トークン入力なしで自動接続できます
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={async () => {
+                await navigator.clipboard.writeText(buildPairingUrl());
+                setConnFeedback('スマホ用ワンタップ接続リンクをコピーしました（iPhoneのSafariで開くだけで自動接続されます）');
+              }}
+            >
+              スマホ用ワンタップリンクをコピー
+            </button>
+          </div>
+        )}
         {mode === 'live' && (
           <div className="row-gap tiny muted">
             <span>実APIキー状態:</span>

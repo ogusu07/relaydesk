@@ -34,6 +34,37 @@ export function saveServerConfig(cfg: ServerConnectionConfig) {
   mode = 'unknown';
 }
 
+/**
+ * URLパラメータ (?server=...&token=...) からワンタップ自動接続し、
+ * セキュリティのためブラウザ履歴・URLバーからトークンを即座に除去する。
+ */
+export function applyPairingFromUrl(): boolean {
+  try {
+    const url = new URL(window.location.href);
+    const server = url.searchParams.get('server');
+    const token = url.searchParams.get('token');
+    if (server) {
+      saveServerConfig({ serverUrl: server, apiToken: token || '' });
+      url.searchParams.delete('server');
+      url.searchParams.delete('token');
+      window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function buildPairingUrl(): string {
+  const cfg = getServerConfig();
+  const base = `${window.location.origin}${window.location.pathname}`;
+  if (!cfg.serverUrl) return base;
+  const sp = new URLSearchParams({ server: cfg.serverUrl });
+  if (cfg.apiToken) sp.set('token', cfg.apiToken);
+  return `${base}?${sp.toString()}`;
+}
+
 let mode: 'unknown' | 'live' | 'demo' = 'unknown';
 
 function buildApiUrl(path: string): string {

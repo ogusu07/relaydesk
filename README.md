@@ -29,11 +29,18 @@ node server/scripts/setup-env.mjs   # APP_SECRET・トークン・VAPID鍵入り
 npm --prefix server start
 ```
 
-### 1b. 本番バックエンドをクラウドへデプロイ（Render Blueprint）
-リポジトリ直下に `render.yaml` と `server/Dockerfile` を同梱しています。
-1. Render (https://render.com) で **New > Blueprint** を選択し、`ogusu07/relaydesk` を接続
-2. 環境変数に `OPENAI_API_KEY` / `GEMINI_API_KEY` / `GMAIL_CLIENT_*` / `VAPID_*` を設定してデプロイ
-3. 公開PWA（https://ogusu07.github.io/relaydesk/）の **連携設定 > 本番サーバー接続設定** に Render のURLと `DEMO_API_TOKEN` を入力して保存（フロントエンドの再ビルド不要で本番接続できます）
+### 1b. 本番バックエンドを1クリックでクラウドへデプロイ（Render）
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ogusu07/relaydesk)
+
+1. 上の **Deploy to Render** ボタンを押して GitHub でサインイン（`render.yaml` が自動でサーバー・秘密鍵・認証トークンを生成します）
+2. 発行されたURLと `DEMO_API_TOKEN` を公開PWAの **連携設定 > 本番サーバー接続設定** に1度だけ入力して保存
+3. 同画面の **「スマホ用ワンタップリンクをコピー」** をiPhoneに送ってSafariで開けば、**iPhone側は入力ゼロで自動接続** されます
+
+### 1c. ローカルPCだけで試す（1コマンド一括起動）
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-relaydesk.ps1
+```
+バックエンド起動・Windows通知リスナー起動・ブラウザ自動接続まで全自動で立ち上がります。
 
 ### 2. Windows常駐通知リスナーのログオン時自動起動登録
 ```powershell
