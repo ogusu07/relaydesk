@@ -25,7 +25,7 @@ PC版LINE（Windows）の通知をWindows OS標準の `UserNotificationListener`
 
 | # | 検証ケース | 確認ポイント | 想定される挙動 / 制限 | 実機検証結果 |
 |---|---|---|---|---|
-| 1 | 権限取得 | `UserNotificationListener.RequestAccessAsync()` が `Allowed` を返すか | パッケージ化アプリまたは設定許可が必要 | 未検証（実機LINEアカウント待ち） |
+| 1 | 権限取得 | `UserNotificationListener.RequestAccessAsync()` が `Allowed` を返すか | パッケージ化アプリまたは設定許可が必要 | **実機APIロード確認済み**（Windows 11 PowerShell で `WinRT_Listener_Loaded=True`。通知許可とLINE実通知受信は本人アカウントで確認） |
 | 2 | 個人トーク（本文表示ON） | 送信者名、本文プレビュー、通知ID、発行時刻が取れるか | テキスト1〜3行のプレビュー取得可。長文は省略される | 未検証 |
 | 3 | グループトーク | グループ名＋発言者名＋本文がどう構造化されるか | `Title` にグループ名、`Body` に `発言者: 本文` 形式で来る場合が多い | 未検証 |
 | 4 | 本文表示OFF設定 | プライバシー設定で本文非表示にした場合の取得内容 | 「新着メッセージがあります」等の定型文のみ取得（カードは「通知プレビュー」表示） | 未検証 |

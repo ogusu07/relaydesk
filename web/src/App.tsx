@@ -20,6 +20,8 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavView>('inbox');
   const [mode, setMode] = useState<'live' | 'demo'>('demo');
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [vapidPublicKey, setVapidPublicKey] = useState('');
+  const [liveProviders, setLiveProviders] = useState<Record<string, boolean>>({});
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [rules, setRules] = useState<ImportanceRule[]>([]);
@@ -45,6 +47,8 @@ export const App: React.FC = () => {
       client.getThreads(),
     ]);
     setUser(meRes.user);
+    setVapidPublicKey(meRes.vapidPublicKey || '');
+    setLiveProviders(meRes.liveProviders || {});
     setConnectors(connRes.connectors);
     setMessages(msgRes.messages);
     setRules(ruleRes.rules);
@@ -228,6 +232,8 @@ export const App: React.FC = () => {
             connectors={connectors}
             rules={rules}
             mode={mode}
+            vapidPublicKey={vapidPublicKey}
+            liveProviders={liveProviders}
             onUpdateConnector={async (id, patch) => {
               await client.updateConnector(id, patch);
               await refreshAll();
@@ -258,6 +264,12 @@ export const App: React.FC = () => {
               setSelectedDetail(null);
               setActiveThread(null);
               refreshAll();
+            }}
+            onServerConfigChanged={async () => {
+              setSelectedId(null);
+              setSelectedDetail(null);
+              setActiveThread(null);
+              await refreshAll();
             }}
           />
         )}

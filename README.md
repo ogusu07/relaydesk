@@ -19,13 +19,25 @@ GitHub Pages上でバックエンド不要のインタラクティブPWAデモ�
 
 ## クイックスタート（ローカル実行）
 
-### 1. バックエンドサーバー起動
+### 1. バックエンドサーバー起動（ローカル）
 ```powershell
 cd server
-copy .env.example .env
-# 実APIを使う場合は .env に OPENAI_API_KEY / GEMINI_API_KEY / GMAIL_CLIENT_ID 等を設定
 npm install
-npm start
+cd ..
+node server/scripts/setup-env.mjs   # APP_SECRET・トークン・VAPID鍵入り .env を自動生成
+# 実APIを使う場合は server/.env に OPENAI_API_KEY / GEMINI_API_KEY / GMAIL_CLIENT_ID 等を追記
+npm --prefix server start
+```
+
+### 1b. 本番バックエンドをクラウドへデプロイ（Render Blueprint）
+リポジトリ直下に `render.yaml` と `server/Dockerfile` を同梱しています。
+1. Render (https://render.com) で **New > Blueprint** を選択し、`ogusu07/relaydesk` を接続
+2. 環境変数に `OPENAI_API_KEY` / `GEMINI_API_KEY` / `GMAIL_CLIENT_*` / `VAPID_*` を設定してデプロイ
+3. 公開PWA（https://ogusu07.github.io/relaydesk/）の **連携設定 > 本番サーバー接続設定** に Render のURLと `DEMO_API_TOKEN` を入力して保存（フロントエンドの再ビルド不要で本番接続できます）
+
+### 2. Windows常駐通知リスナーのログオン時自動起動登録
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows-agent\register-autostart.ps1 -ServerUrl "https://your-server.onrender.com" -AgentToken "<WINDOWS_AGENT_TOKEN>"
 ```
 
 ### 2. フロントエンド（Web/PWA）起動

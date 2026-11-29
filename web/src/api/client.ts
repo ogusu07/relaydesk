@@ -8,19 +8,54 @@ import type {
   UserProfile,
 } from '../types';
 
+const CONN_CONFIG_KEY = 'relaydesk_server_config_v1';
+
+export interface ServerConnectionConfig {
+  serverUrl: string; // 空文字なら同一オリジン(/api)またはデモモード
+  apiToken: string;
+}
+
+export function getServerConfig(): ServerConnectionConfig {
+  try {
+    const raw = localStorage.getItem(CONN_CONFIG_KEY);
+    if (raw) return JSON.parse(raw) as ServerConnectionConfig;
+  } catch {
+    // ignore
+  }
+  return { serverUrl: '', apiToken: '' };
+}
+
+export function saveServerConfig(cfg: ServerConnectionConfig) {
+  const normalized: ServerConnectionConfig = {
+    serverUrl: cfg.serverUrl.trim().replace(/\/+$/, ''),
+    apiToken: cfg.apiToken.trim(),
+  };
+  localStorage.setItem(CONN_CONFIG_KEY, JSON.stringify(normalized));
+  mode = 'unknown';
+}
+
 let mode: 'unknown' | 'live' | 'demo' = 'unknown';
+
+function buildApiUrl(path: string): string {
+  const cfg = getServerConfig();
+  if (cfg.serverUrl) return `${cfg.serverUrl}${path}`;
+  return path;
+}
 
 async function detectMode(): Promise<'live' | 'demo'> {
   if (mode !== 'unknown') return mode;
-  // GitHub Pages 等の静的ホスティングでは最初からデモモード
-  if (window.location.hostname.endsWith('github.io')) {
+  const cfg = getServerConfig();
+
+  // GitHub Pages 等でカスタムサーバーURL未設定ならデモモード
+  if (!cfg.serverUrl && window.location.hostname.endsWith('github.io')) {
     mode = 'demo';
     return mode;
   }
+
   try {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 900);
-    const res = await fetch('/api/health', { signal: ctrl.signal });
+    const timer = setTimeout(() => ctrl.abort(), 1500);
+    const res = await fetch(buildApiUrl('/api/health'), { signal: ctrl.signal });
     clearTimeout(timer);
     mode = res.ok ? 'live' : 'demo';
   } catch {
@@ -29,14 +64,16 @@ async function detectMode(): Promise<'live' | 'demo'> {
   return mode;
 }
 
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers || {}),
-    },
-  });
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const cfg = getServerConfig();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+  if (cfg.apiToken) {
+    headers.Authorization = `Bearer ${cfg.apiToken}`;
+  }
+  const res = await fetch(buildApiUrl(path), { ...init, headers });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as T;
 }
@@ -44,6 +81,23 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const client = {
   async getMode(): Promise<'live' | 'demo'> {
     return detectMode();
+  },
+
+  async testServerConnection(cfg: ServerConnectionConfig): Promise<{ ok: boolean; error?: string }> {
+    const base = cfg.serverUrl.trim().replace(/\/+$/, '');
+    if (!base) return { ok: false, error: 'サーバーURLを入力してください' };
+    try {
+      const res = await fetch(`${base}/api/health`);
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
+      const headers: Record<string, string> = {};
+      if (cfg.apiToken.trim()) headers.Authorization = `Bearer ${cfg.apiToken.trim()}`;
+      const meRes = await fetch(`${base}/api/me`, { headers });
+      if (meRes.status === 401) return { ok: false, error: '認証トークンが一致しません (401)' };
+      if (!meRes.ok) return { ok: false, error: `APIエラー (${meRes.status})` };
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'サーバーに接続できませんでした（URL・HTTPS・CORS設定を確認してください）' };
+    }
   },
 
   async getMe(): Promise<{ user: UserProfile; liveProviders: Record<string, boolean>; vapidPublicKey: string }> {
@@ -102,6 +156,23 @@ export const client = {
   async deleteConnectorData(id: string) {
     if ((await detectMode()) === 'demo') return demoStore.deleteConnectorData(id);
     return apiFetch(`/api/connectors/${encodeURIComponent(id)}/data`, { method: 'DELETE' });
+  },
+
+  async startGmailOAuth(connectorId: string): Promise<{ authUrl: string }> {
+    return apiFetch(`/api/connectors/gmail/oauth/start?connectorId=${encodeURIComponent(connectorId)}`);
+  },
+
+  async registerPushSubscription(sub: PushSubscription, deviceLabel: string) {
+    if ((await detectMode()) === 'demo') return { ok: true };
+    const json = sub.toJSON();
+    return apiFetch('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({
+        endpoint: json.endpoint,
+        keys: json.keys,
+        deviceLabel,
+      }),
+    });
   },
 
   async simulatePcSleepToggle(stopPc: boolean) {

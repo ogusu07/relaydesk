@@ -2,13 +2,16 @@ import React, { useState } from 'react';
 import {
   Bell,
   Cpu,
-  MonitorOff,
+  ExternalLink,
   MonitorCheck,
+  MonitorOff,
   Plus,
   RefreshCw,
+  Server,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import { client, getServerConfig, saveServerConfig } from '../api/client';
 import type { Connector, ImportanceRule, UserProfile } from '../types';
 import { formatLocalTime } from './MessageDetail';
 
@@ -17,6 +20,8 @@ interface Props {
   connectors: Connector[];
   rules: ImportanceRule[];
   mode: 'live' | 'demo';
+  vapidPublicKey: string;
+  liveProviders: Record<string, boolean>;
   onUpdateConnector: (id: string, patch: Partial<Connector>) => Promise<void>;
   onDeleteConnectorData: (id: string) => Promise<void>;
   onTogglePcSleep: (stopPc: boolean) => Promise<void>;
@@ -24,6 +29,7 @@ interface Props {
   onDeleteRule: (id: string) => Promise<void>;
   onUpdateUser: (patch: Partial<UserProfile>) => Promise<void>;
   onResetDemo: () => void;
+  onServerConfigChanged: () => Promise<void>;
 }
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
@@ -33,11 +39,22 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   reconnect_required: { label: '要再接続', cls: 'badge-danger' },
 };
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) outputArray[i] = rawData.charCodeAt(i);
+  return outputArray;
+}
+
 export const SettingsView: React.FC<Props> = ({
   user,
   connectors,
   rules,
   mode,
+  vapidPublicKey,
+  liveProviders,
   onUpdateConnector,
   onDeleteConnectorData,
   onTogglePcSleep,
@@ -45,6 +62,7 @@ export const SettingsView: React.FC<Props> = ({
   onDeleteRule,
   onUpdateUser,
   onResetDemo,
+  onServerConfigChanged,
 }) => {
   const [ruleType, setRuleType] = useState<'sender' | 'group' | 'mention'>('sender');
   const [pattern, setPattern] = useState('');
@@ -52,10 +70,35 @@ export const SettingsView: React.FC<Props> = ({
   const [pushStatus, setPushStatus] = useState<string>(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
+  const [pushMessage, setPushMessage] = useState('');
+
+  const initialCfg = getServerConfig();
+  const [serverUrl, setServerUrl] = useState(initialCfg.serverUrl);
+  const [apiToken, setApiToken] = useState(initialCfg.apiToken);
+  const [connFeedback, setConnFeedback] = useState('');
 
   const pcStopped = connectors.some(
     (c) => c.ingest_method === 'windows_os_notification' && c.status === 'stopped'
   );
+
+  const handleSaveServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setConnFeedback('接続確認中…');
+    if (!serverUrl.trim()) {
+      saveServerConfig({ serverUrl: '', apiToken: '' });
+      setConnFeedback('デモモードに戻しました');
+      await onServerConfigChanged();
+      return;
+    }
+    const res = await client.testServerConnection({ serverUrl, apiToken });
+    if (!res.ok) {
+      setConnFeedback(`接続失敗: ${res.error}`);
+      return;
+    }
+    saveServerConfig({ serverUrl, apiToken });
+    setConnFeedback('本番サーバーへ接続しました！');
+    await onServerConfigChanged();
+  };
 
   const handleRequestPush = async () => {
     if (typeof Notification === 'undefined') {
@@ -66,10 +109,35 @@ export const SettingsView: React.FC<Props> = ({
     setPushStatus(perm);
     if (perm === 'granted' && 'serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.ready;
+      if (mode === 'live' && vapidPublicKey && 'pushManager' in reg) {
+        try {
+          const sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(vapidPublicKey) as BufferSource,
+          });
+          await client.registerPushSubscription(sub, navigator.userAgent.includes('iPhone') ? 'iPhone PWA' : 'Windows Browser');
+          setPushMessage('サーバーへのWeb Push購読登録が完了しました');
+        } catch (err) {
+          setPushMessage(`Push購読登録エラー: ${(err as Error).message}`);
+        }
+      }
       reg.showNotification('重要な連絡があります', {
         body: 'ロック画面プライバシー保護が有効です（本文は表示されません）',
         icon: './icon.svg',
       });
+    }
+  };
+
+  const handleGmailOAuth = async (connectorId: string) => {
+    if (mode === 'demo') {
+      window.alert('本番バックエンドに接続すると、Google OAuth2 認可画面が開きます。');
+      return;
+    }
+    try {
+      const { authUrl } = await client.startGmailOAuth(connectorId);
+      window.open(authUrl, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      window.alert(`Gmail OAuth開始エラー: ${(err as Error).message}`);
     }
   };
 
@@ -113,6 +181,56 @@ export const SettingsView: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {/* 本番バックエンド接続設定 */}
+      <section className="card">
+        <div className="card-header">
+          <div className="row-gap">
+            <Server size={17} className="accent-icon" />
+            <h3>本番サーバー接続設定</h3>
+          </div>
+          <span className={`badge ${mode === 'live' ? 'badge-ok' : 'badge-neutral'}`}>
+            {mode === 'live' ? 'Live サーバー接続中' : 'デモモード（ブラウザ内データ）'}
+          </span>
+        </div>
+        <p className="small muted">
+          デプロイした RelayDesk サーバーのURLとAPIトークンを設定すると、このPWAからそのまま実データ同期・実AI・Gmail連携・Web Pushを利用できます（空欄で保存するとデモモードへ戻ります）。
+        </p>
+        <form className="rule-form" onSubmit={handleSaveServer}>
+          <input
+            className="input"
+            style={{ gridColumn: 'span 2' }}
+            placeholder="https://your-relaydesk-server.onrender.com"
+            value={serverUrl}
+            onChange={(e) => setServerUrl(e.target.value)}
+          />
+          <input
+            className="input"
+            type="password"
+            placeholder="DEMO_API_TOKEN"
+            value={apiToken}
+            onChange={(e) => setApiToken(e.target.value)}
+          />
+          <button type="submit" className="btn btn-primary btn-sm">
+            接続テスト＆保存
+          </button>
+        </form>
+        {connFeedback && <div className="small muted">{connFeedback}</div>}
+        {mode === 'live' && (
+          <div className="row-gap tiny muted">
+            <span>実APIキー状態:</span>
+            <span className={`badge ${liveProviders.openai ? 'badge-ok' : 'badge-neutral'}`}>
+              OpenAI {liveProviders.openai ? '実API' : 'デモ'}
+            </span>
+            <span className={`badge ${liveProviders.gemini ? 'badge-ok' : 'badge-neutral'}`}>
+              Gemini {liveProviders.gemini ? '実API' : 'デモ'}
+            </span>
+            <span className={`badge ${liveProviders.claude ? 'badge-ok' : 'badge-neutral'}`}>
+              Claude {liveProviders.claude ? '実API' : '未設定'}
+            </span>
+          </div>
+        )}
+      </section>
 
       {/* 連携元一覧 */}
       <section className="card">
@@ -171,26 +289,33 @@ export const SettingsView: React.FC<Props> = ({
                 </div>
 
                 <div className="row-between" style={{ marginTop: 8 }}>
-                  {c.status === 'reconnect_required' ? (
-                    <button
-                      className="btn btn-primary btn-sm"
-                      onClick={() => onUpdateConnector(c.id, { status: 'running', status_reason: '' })}
-                    >
-                      再接続する
-                    </button>
-                  ) : (
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      onClick={() =>
-                        onUpdateConnector(c.id, {
-                          status: 'reconnect_required',
-                          status_reason: 'アクセス権限の失効をシミュレート（他の連携と既存受信箱は継続利用可）',
-                        })
-                      }
-                    >
-                      権限失効テスト
-                    </button>
-                  )}
+                  <div className="row-gap">
+                    {c.provider === 'gmail' && (
+                      <button className="btn btn-outline btn-sm" onClick={() => handleGmailOAuth(c.id)}>
+                        <ExternalLink size={12} /> Google認可
+                      </button>
+                    )}
+                    {c.status === 'reconnect_required' ? (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onUpdateConnector(c.id, { status: 'running', status_reason: '' })}
+                      >
+                        再接続する
+                      </button>
+                    ) : (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          onUpdateConnector(c.id, {
+                            status: 'reconnect_required',
+                            status_reason: 'アクセス権限の失効をシミュレート（他の連携と既存受信箱は継続利用可）',
+                          })
+                        }
+                      >
+                        権限失効テスト
+                      </button>
+                    )}
+                  </div>
 
                   <button
                     className="btn btn-ghost btn-sm text-err"
@@ -200,7 +325,7 @@ export const SettingsView: React.FC<Props> = ({
                       }
                     }}
                   >
-                    <Trash2 size={13} /> 連携解除＆データ削除
+                    <Trash2 size={13} /> 解除＆削除
                   </button>
                 </div>
               </div>
@@ -275,9 +400,10 @@ export const SettingsView: React.FC<Props> = ({
           <div className="row-between">
             <span className="small">現在の通知権限: <strong>{pushStatus}</strong></span>
             <button className="btn btn-primary btn-sm" onClick={handleRequestPush}>
-              通知を許可 / テスト表示
+              通知を許可 / 購読登録
             </button>
           </div>
+          {pushMessage && <div className="tiny text-ok">{pushMessage}</div>}
         </section>
 
         <section className="card">
@@ -288,7 +414,7 @@ export const SettingsView: React.FC<Props> = ({
           {user && (
             <div className="budget-grid small">
               <div className="row-between">
-                <span className="muted">今月の見積利用額</span>
+                <span className="muted">今月の利用額</span>
                 <strong>${user.monthly_spend_usd.toFixed(4)} / ${user.monthly_budget_usd.toFixed(2)}</strong>
               </div>
               <div className="row-between">
