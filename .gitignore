@@ -1,0 +1,10 @@
+node_modules/
+dist/
+server/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+windows-agent/**/bin/
+windows-agent/**/obj/
+.DS_Store

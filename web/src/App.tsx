@@ -1,0 +1,282 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Inbox, MessageSquareText, Settings, Sparkles } from 'lucide-react';
+import { client } from './api/client';
+import type {
+  Connector,
+  ConsultThread,
+  ImportanceRule,
+  InboxTab,
+  MessageItem,
+  UserMessageStatus,
+  UserProfile,
+} from './types';
+import { InboxView } from './components/InboxView';
+import { ConsultView } from './components/ConsultView';
+import { SettingsView } from './components/SettingsView';
+
+type NavView = 'inbox' | 'consult' | 'settings';
+
+export const App: React.FC = () => {
+  const [nav, setNav] = useState<NavView>('inbox');
+  const [mode, setMode] = useState<'live' | 'demo'>('demo');
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [connectors, setConnectors] = useState<Connector[]>([]);
+  const [messages, setMessages] = useState<MessageItem[]>([]);
+  const [rules, setRules] = useState<ImportanceRule[]>([]);
+  const [threads, setThreads] = useState<ConsultThread[]>([]);
+  const [activeThread, setActiveThread] = useState<ConsultThread | null>(null);
+
+  const [tab, setTab] = useState<InboxTab>('all');
+  const [connectorFilter, setConnectorFilter] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<MessageItem | null>(null);
+  const [runningAiId, setRunningAiId] = useState<string | null>(null);
+  const [consultBusy, setConsultBusy] = useState(false);
+
+  const refreshAll = useCallback(async () => {
+    const m = await client.getMode();
+    setMode(m);
+    const [meRes, connRes, msgRes, ruleRes, threadRes] = await Promise.all([
+      client.getMe(),
+      client.getConnectors(),
+      client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined }),
+      client.getRules(),
+      client.getThreads(),
+    ]);
+    setUser(meRes.user);
+    setConnectors(connRes.connectors);
+    setMessages(msgRes.messages);
+    setRules(ruleRes.rules);
+    setThreads(threadRes.threads);
+
+    if (selectedId) {
+      try {
+        const d = await client.getMessage(selectedId);
+        setSelectedDetail(d.message);
+      } catch {
+        setSelectedDetail(null);
+      }
+    }
+    if (activeThread) {
+      try {
+        const td = await client.getThread(activeThread.id);
+        setActiveThread(td.thread);
+      } catch {
+        // ignore
+      }
+    } else if (threadRes.threads.length > 0) {
+      const td = await client.getThread(threadRes.threads[0].id);
+      setActiveThread(td.thread);
+    }
+  }, [tab, connectorFilter, searchQuery, selectedId, activeThread?.id]);
+
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
+
+  useEffect(() => {
+    // 初期ロード時にデスクトップ幅なら先頭連絡を選択
+    if (window.innerWidth >= 960 && !selectedId && messages.length > 0) {
+      handleSelectMessage(messages[0]);
+    }
+  }, [messages.length]);
+
+  const handleSelectMessage = async (m: MessageItem | null) => {
+    if (!m) {
+      setSelectedId(null);
+      setSelectedDetail(null);
+      return;
+    }
+    setSelectedId(m.id);
+    const res = await client.getMessage(m.id);
+    setSelectedDetail(res.message);
+  };
+
+  const handleUpdateState = async (
+    id: string,
+    patch: { status?: UserMessageStatus; snooze_until?: string | null; manual_important?: number | null }
+  ) => {
+    await client.updateMessageState(id, patch);
+    await refreshAll();
+  };
+
+  const handleRunAi = async (id: string) => {
+    setRunningAiId(id);
+    try {
+      await client.runMessageAi(id);
+      await refreshAll();
+    } finally {
+      setRunningAiId(null);
+    }
+  };
+
+  const handleSelectThread = async (id: string) => {
+    const res = await client.getThread(id);
+    setActiveThread(res.thread);
+  };
+
+  const handleCreateThread = async (payload: {
+    title?: string;
+    referenced_message_ids: string[];
+    initial_message: string;
+  }) => {
+    setConsultBusy(true);
+    try {
+      const res = await client.createThread(payload);
+      await refreshAll();
+      if (res.thread?.id) {
+        const td = await client.getThread(res.thread.id);
+        setActiveThread(td.thread);
+      }
+    } finally {
+      setConsultBusy(false);
+    }
+  };
+
+  const handleSendTurn = async (threadId: string, content: string) => {
+    setConsultBusy(true);
+    try {
+      await client.addTurn(threadId, content);
+      const td = await client.getThread(threadId);
+      setActiveThread(td.thread);
+      await refreshAll();
+    } finally {
+      setConsultBusy(false);
+    }
+  };
+
+  const importantCount = messages.filter((m) => m.effective_important && m.user_status !== 'done').length;
+
+  return (
+    <div className="app-shell">
+      <aside className="side-nav">
+        <div className="brand">
+          <div className="brand-icon">
+            <Sparkles size={18} />
+          </div>
+          <div>
+            <div className="brand-name">RelayDesk</div>
+            <div className="brand-sub">{mode === 'live' ? 'Live Server 接続中' : 'PWA インタラクティブデモ'}</div>
+          </div>
+        </div>
+
+        <nav className="nav-links">
+          <button className={`nav-btn ${nav === 'inbox' ? 'active' : ''}`} onClick={() => setNav('inbox')}>
+            <Inbox size={18} />
+            <span>受信箱</span>
+            {importantCount > 0 && <span className="nav-count">{importantCount}</span>}
+          </button>
+          <button className={`nav-btn ${nav === 'consult' ? 'active' : ''}`} onClick={() => setNav('consult')}>
+            <MessageSquareText size={18} />
+            <span>AIに相談</span>
+          </button>
+          <button className={`nav-btn ${nav === 'settings' ? 'active' : ''}`} onClick={() => setNav('settings')}>
+            <Settings size={18} />
+            <span>連携設定</span>
+          </button>
+        </nav>
+
+        <div className="side-footer tiny muted">
+          <div>Windows 11 & iPhone PWA</div>
+          <div>返信は元アプリから本人が実行</div>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <header className="mobile-header">
+          <div className="row-gap">
+            <Sparkles size={17} className="accent-icon" />
+            <strong>RelayDesk</strong>
+          </div>
+          <span className="badge badge-neutral">{mode === 'live' ? 'Live' : 'Demo'}</span>
+        </header>
+
+        {nav === 'inbox' && (
+          <InboxView
+            messages={messages}
+            connectors={connectors}
+            tab={tab}
+            onTabChange={setTab}
+            connectorFilter={connectorFilter}
+            onConnectorFilterChange={setConnectorFilter}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            selectedMessage={selectedDetail}
+            onSelectMessage={handleSelectMessage}
+            onUpdateState={handleUpdateState}
+            onRunAi={handleRunAi}
+            runningAiId={runningAiId}
+          />
+        )}
+
+        {nav === 'consult' && (
+          <ConsultView
+            threads={threads}
+            activeThread={activeThread}
+            allMessages={messages}
+            onSelectThread={handleSelectThread}
+            onCreateThread={handleCreateThread}
+            onSendTurn={handleSendTurn}
+            busy={consultBusy}
+          />
+        )}
+
+        {nav === 'settings' && (
+          <SettingsView
+            user={user}
+            connectors={connectors}
+            rules={rules}
+            mode={mode}
+            onUpdateConnector={async (id, patch) => {
+              await client.updateConnector(id, patch);
+              await refreshAll();
+            }}
+            onDeleteConnectorData={async (id) => {
+              await client.deleteConnectorData(id);
+              await refreshAll();
+            }}
+            onTogglePcSleep={async (stopPc) => {
+              await client.simulatePcSleepToggle(stopPc);
+              await refreshAll();
+            }}
+            onAddRule={async (r) => {
+              await client.addRule(r);
+              await refreshAll();
+            }}
+            onDeleteRule={async (id) => {
+              await client.deleteRule(id);
+              await refreshAll();
+            }}
+            onUpdateUser={async (patch) => {
+              await client.updateMe(patch);
+              await refreshAll();
+            }}
+            onResetDemo={() => {
+              client.resetDemo();
+              setSelectedId(null);
+              setSelectedDetail(null);
+              setActiveThread(null);
+              refreshAll();
+            }}
+          />
+        )}
+      </main>
+
+      <nav className="mobile-bottom-nav">
+        <button className={nav === 'inbox' ? 'active' : ''} onClick={() => setNav('inbox')}>
+          <Inbox size={20} />
+          <span>受信箱</span>
+        </button>
+        <button className={nav === 'consult' ? 'active' : ''} onClick={() => setNav('consult')}>
+          <MessageSquareText size={20} />
+          <span>AIに相談</span>
+        </button>
+        <button className={nav === 'settings' ? 'active' : ''} onClick={() => setNav('settings')}>
+          <Settings size={20} />
+          <span>連携設定</span>
+        </button>
+      </nav>
+    </div>
+  );
+};
