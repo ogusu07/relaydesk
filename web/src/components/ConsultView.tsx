@@ -34,6 +34,7 @@ export const ConsultView: React.FC<Props> = ({
   const [selectedProjectId, setSelectedProjectId] = useState('');
   const [selectedRefIds, setSelectedRefIds] = useState<string[]>([]);
   const [replyText, setReplyText] = useState('');
+  const [sendError, setSendError] = useState('');
 
   const aiAllowedMessages = allMessages.filter((m) => m.ai_enabled === 1);
 
@@ -44,23 +45,33 @@ export const ConsultView: React.FC<Props> = ({
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPrompt.trim()) return;
-    await onCreateThread({
-      project_id: selectedProjectId || null,
-      referenced_message_ids: selectedRefIds,
-      initial_message: newPrompt.trim(),
-    });
-    setNewPrompt('');
-    setSelectedProjectId('');
-    setSelectedRefIds([]);
-    setCreating(false);
+    setSendError('');
+    try {
+      await onCreateThread({
+        project_id: selectedProjectId || null,
+        referenced_message_ids: selectedRefIds,
+        initial_message: newPrompt.trim(),
+      });
+      setNewPrompt('');
+      setSelectedProjectId('');
+      setSelectedRefIds([]);
+      setCreating(false);
+    } catch (err) {
+      setSendError(`送信に失敗しました: ${(err as Error).message}`);
+    }
   };
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeThread || !replyText.trim()) return;
+    setSendError('');
     const text = replyText.trim();
-    setReplyText('');
-    await onSendTurn(activeThread.id, text);
+    try {
+      await onSendTurn(activeThread.id, text);
+      setReplyText('');
+    } catch (err) {
+      setSendError(`送信に失敗しました（入力は保持されています）: ${(err as Error).message}`);
+    }
   };
 
   return (
@@ -224,6 +235,12 @@ export const ConsultView: React.FC<Props> = ({
                 </div>
               ))}
             </div>
+
+            {sendError && (
+              <div className="warn-banner small" role="alert">
+                {sendError}
+              </div>
+            )}
 
             <form className="turn-input-bar" onSubmit={handleSend}>
               <input

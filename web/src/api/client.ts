@@ -38,16 +38,36 @@ export function saveServerConfig(cfg: ServerConnectionConfig) {
 }
 
 /**
- * URLパラメータ (?server=...&token=...) からワンタップ自動接続し、
- * セキュリティのためブラウザ履歴・URLバーからトークンを即座に除去する。
+ * URLパラメータ (?pair=<code> または ?server=...&token=...) からワンタップ自動接続し、
+ * セキュリティのためブラウザ履歴・URLバーから即座に除去する。
  */
-export function applyPairingFromUrl(): boolean {
+export async function applyPairingFromUrl(): Promise<boolean> {
   try {
     const url = new URL(window.location.href);
+    const pairCode = url.searchParams.get('pair');
     const server = url.searchParams.get('server');
     const token = url.searchParams.get('token');
-    if (server) {
-      saveServerConfig({ serverUrl: server, apiToken: token || '' });
+
+    if (pairCode) {
+      const base = (server || '').trim().replace(/\/+$/, '');
+      url.searchParams.delete('pair');
+      url.searchParams.delete('server');
+      window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
+      const res = await fetch(`${base}/api/auth/exchange-pairing`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: pairCode }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { token: string };
+        saveServerConfig({ serverUrl: base, apiToken: data.token });
+        return true;
+      }
+      return false;
+    }
+
+    if (server || token) {
+      saveServerConfig({ serverUrl: server || '', apiToken: token || '' });
       url.searchParams.delete('server');
       url.searchParams.delete('token');
       window.history.replaceState({}, document.title, url.pathname + url.search + url.hash);
@@ -59,13 +79,18 @@ export function applyPairingFromUrl(): boolean {
   return false;
 }
 
-export function buildPairingUrl(): string {
+export function buildPairingUrl(code?: string): string {
   const cfg = getServerConfig();
   const base = `${window.location.origin}${window.location.pathname}`;
-  if (!cfg.serverUrl) return base;
-  const sp = new URLSearchParams({ server: cfg.serverUrl });
+  const sp = new URLSearchParams();
+  if (cfg.serverUrl) sp.set('server', cfg.serverUrl);
+  if (code) {
+    sp.set('pair', code);
+    return `${base}?${sp.toString()}`;
+  }
   if (cfg.apiToken) sp.set('token', cfg.apiToken);
-  return `${base}?${sp.toString()}`;
+  const qs = sp.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 let mode: 'unknown' | 'live' | 'demo' = 'unknown';
@@ -80,21 +105,13 @@ async function detectMode(): Promise<'live' | 'demo'> {
   if (mode !== 'unknown') return mode;
   const cfg = getServerConfig();
 
-  // GitHub Pages 等でカスタムサーバーURL未設定ならデモモード
+  // UI#2: GitHub Pages 静的ホスティングでサーバー未設定のときのみデモモード。
+  // 本番ドメイン（workers.dev / localhost等）では通信障害時に勝手にデモへ切り替えない。
   if (!cfg.serverUrl && window.location.hostname.endsWith('github.io')) {
     mode = 'demo';
     return mode;
   }
-
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1500);
-    const res = await fetch(buildApiUrl('/api/health'), { signal: ctrl.signal });
-    clearTimeout(timer);
-    mode = res.ok ? 'live' : 'demo';
-  } catch {
-    mode = 'demo';
-  }
+  mode = 'live';
   return mode;
 }
 
@@ -355,6 +372,14 @@ export const client = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  async createPairingUrl(): Promise<string> {
+    if ((await detectMode()) === 'live') {
+      const res = await apiFetch<{ code: string }>('/api/auth/pairing-code', { method: 'POST' });
+      return buildPairingUrl(res.code);
+    }
+    return buildPairingUrl();
   },
 
   resetDemo() {

@@ -157,10 +157,21 @@ export async function handleLineWebhook(env, rawBody, signatureHeader, { evaluat
 }
 
 // ============================================================
-// 2. Gmail OAuth2 & historyId 差分同期
+// 2. Gmail OAuth2 & historyId 差分同期 (R12: 短期nonce state検証 / R08: 永続キューで欠落ゼロ)
 // ============================================================
-export function buildGmailAuthUrl(env, origin, connectorId = 'conn-gmail-main') {
+export async function buildGmailAuthUrl(env, origin, connectorId = 'conn-gmail-main') {
   const redirectUri = env.GMAIL_REDIRECT_URI || `${origin}/api/connectors/gmail/oauth/callback`;
+  const nonceBytes = new Uint8Array(24);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = bytesToHex(nonceBytes);
+  const expiresAt = Date.now() + 10 * 60_000;
+
+  // 期限切れstateの掃除＆新規nonce保存
+  await env.DB.prepare('DELETE FROM oauth_states WHERE expires_at < ?').bind(Date.now()).run();
+  await env.DB.prepare('INSERT INTO oauth_states (nonce, user_id, connector_id, expires_at) VALUES (?, ?, ?, ?)')
+    .bind(nonce, OWNER_ID, connectorId, expiresAt)
+    .run();
+
   const params = new URLSearchParams({
     client_id: env.GMAIL_CLIENT_ID || '',
     redirect_uri: redirectUri,
@@ -168,12 +179,23 @@ export function buildGmailAuthUrl(env, origin, connectorId = 'conn-gmail-main') 
     scope: 'https://www.googleapis.com/auth/gmail.readonly',
     access_type: 'offline',
     prompt: 'consent',
-    state: connectorId,
+    state: nonce,
   });
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
-export async function handleGmailOAuthCallback(env, origin, code, connectorId) {
+export async function handleGmailOAuthCallback(env, origin, code, stateNonce) {
+  if (!stateNonce) throw new Error('missing_oauth_state');
+  const row = await env.DB.prepare('SELECT * FROM oauth_states WHERE nonce = ? AND user_id = ?')
+    .bind(stateNonce, OWNER_ID)
+    .first();
+  if (!row || Number(row.expires_at) < Date.now()) {
+    throw new Error('invalid_or_expired_oauth_state');
+  }
+  // 1回限りの使い捨てとして即削除
+  await env.DB.prepare('DELETE FROM oauth_states WHERE nonce = ?').bind(stateNonce).run();
+  const connectorId = row.connector_id || 'conn-gmail-main';
+
   const redirectUri = env.GMAIL_REDIRECT_URI || `${origin}/api/connectors/gmail/oauth/callback`;
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -190,7 +212,6 @@ export async function handleGmailOAuthCallback(env, origin, code, connectorId) {
   const tokens = await res.json();
   tokens.obtained_at = Date.now();
 
-  // メールアドレスを取得してラベル更新
   let accountLabel = null;
   try {
     const prof = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
@@ -211,10 +232,10 @@ export async function handleGmailOAuthCallback(env, origin, code, connectorId) {
          status = 'running', status_reason = '', updated_at = ?
      WHERE id = ?`
   )
-    .bind(JSON.stringify(tokens), accountLabel, now, connectorId || 'conn-gmail-main')
+    .bind(JSON.stringify(tokens), accountLabel, now, connectorId)
     .run();
 
-  return { ok: true, email: accountLabel };
+  return { ok: true, email: accountLabel, connectorId };
 }
 
 async function getValidGmailAccessToken(env, conn) {
@@ -274,109 +295,194 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
     return { synced: 0, skipped: 'not_connected' };
   }
 
-  const accessToken = await getValidGmailAccessToken(env, conn);
-  const now = new Date().toISOString();
-  if (!accessToken) {
-    await env.DB.prepare(`UPDATE connectors SET status = 'reconnect_required', status_reason = 'Gmailのアクセス権限が失効しました。再接続してください。', updated_at = ? WHERE id = ?`)
-      .bind(now, connectorId)
-      .run();
-    return { synced: 0, error: 'reconnect_required' };
+  // UI#6: 同時同期抑止ロック（30秒）
+  const nowMs = Date.now();
+  if (Number(conn.sync_in_progress_until || 0) > nowMs) {
+    return { synced: 0, skipped: 'sync_in_progress' };
   }
-
-  const listUrl = conn.cursor
-    ? `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(conn.cursor)}&historyTypes=messageAdded`
-    : `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=10&q=in:inbox`;
-
-  const res = await fetch(listUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
-  if (res.status === 401 || res.status === 403) {
-    await env.DB.prepare(`UPDATE connectors SET status = 'reconnect_required', status_reason = 'Gmailのアクセス権限が失効しました。再接続してください。', updated_at = ? WHERE id = ?`)
-      .bind(now, connectorId)
-      .run();
-    return { synced: 0, error: 'reconnect_required' };
-  }
-  if (res.status === 404 && conn.cursor) {
-    // historyIdが古すぎる場合はカーソルリセットして次回再同期
-    await env.DB.prepare('UPDATE connectors SET cursor = NULL, updated_at = ? WHERE id = ?').bind(now, connectorId).run();
-    return { synced: 0, resetCursor: true };
-  }
-  if (!res.ok) return { synced: 0, error: `gmail_http_${res.status}` };
-
-  const data = await res.json();
-  const messageIds = conn.cursor
-    ? [...new Set((data.history || []).flatMap((h) => (h.messagesAdded || []).map((m) => m.message.id)))]
-    : (data.messages || []).map((m) => m.id);
-
-  let latestCursor = data.historyId ? String(data.historyId) : conn.cursor;
-  let synced = 0;
-
-  for (const mid of messageIds.slice(0, 12)) {
-    const dedupKey = `api:${OWNER_ID}:${connectorId}:${mid}`;
-    const dup = await env.DB.prepare('SELECT id FROM messages WHERE dedup_key = ?').bind(dedupKey).first();
-    if (dup) continue;
-
-    const dRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${mid}?format=full`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
-    if (!dRes.ok) continue;
-    const m = await dRes.json();
-    if (m.historyId) latestCursor = String(m.historyId);
-
-    const headers = m.payload?.headers || [];
-    const getH = (name) => headers.find((h) => h.name.toLowerCase() === name)?.value || '';
-    const senderName = getH('from') || 'Gmail送信者';
-    const conversationName = getH('subject') || '(件名なし)';
-    const plain = extractPlainTextFromPayload(m.payload).trim();
-    const body = (plain || m.snippet || '').slice(0, 4000);
-    const occurredAt = m.internalDate ? new Date(Number(m.internalDate)).toISOString() : now;
-    const sourceLink = `https://mail.google.com/mail/u/0/#inbox/${m.threadId || m.id}`;
-
-    const msgId = `msg-${crypto.randomUUID().slice(0, 12)}`;
-    const rule = await evaluateRules(env, { senderName, conversationName, body });
-
-    await env.DB.prepare(
-      `INSERT INTO messages (id, user_id, connector_id, external_message_id, dedup_key, sender_name, conversation_name, body, capture_scope, source_link, source_link_hint, occurred_at, ingested_at, content_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'full_body', ?, 'Gmailのスレッドをブラウザまたはアプリで開きます', ?, ?, 1)`
-    )
-      .bind(msgId, OWNER_ID, connectorId, mid, dedupKey, senderName, conversationName, body, sourceLink, occurredAt, now)
-      .run();
-
-    await env.DB.prepare(
-      `INSERT INTO message_states (message_id, user_id, status, rule_important, rule_reason, version, updated_at)
-       VALUES (?, ?, 'inbox', ?, ?, 1, ?)`
-    )
-      .bind(msgId, OWNER_ID, rule.isImportant ? 1 : 0, rule.reason, now)
-      .run();
-
-    synced += 1;
-    if (conn.ai_enabled) {
-      await runAiForMessage(env, msgId, false);
-    }
-  }
-
-  await env.DB.prepare(
-    `UPDATE connectors SET last_sync_at = ?, cursor = COALESCE(?, cursor), status = 'running', status_reason = '', updated_at = ? WHERE id = ?`
-  )
-    .bind(now, latestCursor, now, connectorId)
+  await env.DB.prepare('UPDATE connectors SET sync_in_progress_until = ? WHERE id = ?')
+    .bind(nowMs + 30_000, connectorId)
     .run();
 
-  return { synced };
+  try {
+    const accessToken = await getValidGmailAccessToken(env, conn);
+    const now = new Date().toISOString();
+    if (!accessToken) {
+      await env.DB.prepare(`UPDATE connectors SET status = 'reconnect_required', status_reason = 'Gmailのアクセス権限が失効しました。再接続してください。', updated_at = ? WHERE id = ?`)
+        .bind(now, connectorId)
+        .run();
+      return { synced: 0, error: 'reconnect_required' };
+    }
+
+    // R08: まず未処理キューに残件がなければ Gmail API から nextPageToken を辿って全件キューへ投入
+    const existingPending = await env.DB.prepare('SELECT COUNT(*) as cnt FROM gmail_sync_queue WHERE connector_id = ?')
+      .bind(connectorId)
+      .first();
+
+    let candidateCursor = conn.cursor;
+    if (Number(existingPending?.cnt || 0) === 0) {
+      let pageToken = null;
+      let pages = 0;
+      const collectedIds = new Set();
+
+      do {
+        pages += 1;
+        const baseUrl = conn.cursor
+          ? `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(conn.cursor)}&historyTypes=messageAdded`
+          : `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=25&q=in:inbox`;
+        const pageUrl = pageToken ? `${baseUrl}&pageToken=${encodeURIComponent(pageToken)}` : baseUrl;
+
+        const res = await fetch(pageUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+        if (res.status === 401 || res.status === 403) {
+          await env.DB.prepare(`UPDATE connectors SET status = 'reconnect_required', status_reason = 'Gmailのアクセス権限が失効しました。再接続してください。', updated_at = ? WHERE id = ?`)
+            .bind(now, connectorId)
+            .run();
+          return { synced: 0, error: 'reconnect_required' };
+        }
+        if (res.status === 404 && conn.cursor) {
+          await env.DB.prepare('UPDATE connectors SET cursor = NULL, updated_at = ? WHERE id = ?').bind(now, connectorId).run();
+          return { synced: 0, resetCursor: true };
+        }
+        if (!res.ok) return { synced: 0, error: `gmail_http_${res.status}` };
+
+        const data = await res.json();
+        if (data.historyId) candidateCursor = String(data.historyId);
+        const ids = conn.cursor
+          ? (data.history || []).flatMap((h) => (h.messagesAdded || []).map((m) => m.message.id))
+          : (data.messages || []).map((m) => m.id);
+        for (const id of ids) collectedIds.add(id);
+        pageToken = data.nextPageToken || null;
+      } while (pageToken && pages < 5);
+
+      for (const mid of collectedIds) {
+        await env.DB.prepare('INSERT OR IGNORE INTO gmail_sync_queue (connector_id, external_message_id, created_at) VALUES (?, ?, ?)')
+          .bind(connectorId, mid, Date.now())
+          .run();
+      }
+    }
+
+    // 永続キューからバッチ処理（1回最大12件、失敗したIDはキューに残り次回再試行）
+    const { results: batch } = await env.DB.prepare(
+      'SELECT external_message_id FROM gmail_sync_queue WHERE connector_id = ? ORDER BY created_at ASC LIMIT 12'
+    )
+      .bind(connectorId)
+      .all();
+
+    let latestCursor = candidateCursor;
+    let synced = 0;
+    let hadFetchError = false;
+
+    for (const row of batch) {
+      const mid = row.external_message_id;
+      const dedupKey = `api:${OWNER_ID}:${connectorId}:${mid}`;
+      const dup = await env.DB.prepare('SELECT id FROM messages WHERE dedup_key = ?').bind(dedupKey).first();
+      if (dup) {
+        await env.DB.prepare('DELETE FROM gmail_sync_queue WHERE connector_id = ? AND external_message_id = ?')
+          .bind(connectorId, mid)
+          .run();
+        continue;
+      }
+
+      const dRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${mid}?format=full`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!dRes.ok) {
+        hadFetchError = true;
+        continue;
+      }
+      const m = await dRes.json();
+      if (m.historyId) latestCursor = String(m.historyId);
+
+      const headers = m.payload?.headers || [];
+      const getH = (name) => headers.find((h) => h.name.toLowerCase() === name)?.value || '';
+      const senderName = getH('from') || 'Gmail送信者';
+      const conversationName = getH('subject') || '(件名なし)';
+      const plain = extractPlainTextFromPayload(m.payload).trim();
+
+      // UI#3: 原文の取得範囲を正確に記録（4000文字超過やHTMLのみsnippet代替を明示）
+      let captureScope = 'full_body';
+      let body = plain;
+      if (!plain) {
+        captureScope = 'notification_preview';
+        body = m.snippet || '';
+      } else if (plain.length > 4000) {
+        captureScope = 'truncated_body';
+        body = `${plain.slice(0, 4000)}\n\n…（先頭4000文字のみ取得）`;
+      }
+
+      const occurredAt = m.internalDate ? new Date(Number(m.internalDate)).toISOString() : now;
+      const sourceLink = `https://mail.google.com/mail/u/0/#inbox/${m.threadId || m.id}`;
+
+      const msgId = `msg-${crypto.randomUUID().slice(0, 12)}`;
+      const rule = await evaluateRules(env, { senderName, conversationName, body });
+
+      await env.DB.prepare(
+        `INSERT INTO messages (id, user_id, connector_id, external_message_id, dedup_key, sender_name, conversation_name, body, capture_scope, source_link, source_link_hint, occurred_at, ingested_at, content_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Gmailのスレッドをブラウザまたはアプリで開きます', ?, ?, 1)`
+      )
+        .bind(msgId, OWNER_ID, connectorId, mid, dedupKey, senderName, conversationName, body, captureScope, sourceLink, occurredAt, now)
+        .run();
+
+      await env.DB.prepare(
+        `INSERT INTO message_states (message_id, user_id, status, rule_important, rule_reason, version, updated_at)
+         VALUES (?, ?, 'inbox', ?, ?, 1, ?)`
+      )
+        .bind(msgId, OWNER_ID, rule.isImportant ? 1 : 0, rule.reason, now)
+        .run();
+
+      await env.DB.prepare('DELETE FROM gmail_sync_queue WHERE connector_id = ? AND external_message_id = ?')
+        .bind(connectorId, mid)
+        .run();
+
+      synced += 1;
+      if (conn.ai_enabled) {
+        await runAiForMessage(env, msgId, false);
+      }
+    }
+
+    // R08: 未処理キューが完全に空かつエラーなしのときだけカーソルを確定する
+    const remaining = await env.DB.prepare('SELECT COUNT(*) as cnt FROM gmail_sync_queue WHERE connector_id = ?')
+      .bind(connectorId)
+      .first();
+    const remCount = Number(remaining?.cnt || 0);
+    const cursorToSave = remCount === 0 && !hadFetchError ? latestCursor : conn.cursor;
+
+    await env.DB.prepare(
+      `UPDATE connectors SET last_sync_at = ?, cursor = COALESCE(?, cursor), status = 'running', status_reason = '', updated_at = ? WHERE id = ?`
+    )
+      .bind(now, cursorToSave, now, connectorId)
+      .run();
+
+    return { synced, remaining: remCount };
+  } finally {
+    await env.DB.prepare('UPDATE connectors SET sync_in_progress_until = 0 WHERE id = ?').bind(connectorId).run();
+  }
 }
 
 // ============================================================
-// 3. Slack Events API Webhook
+// 3. Slack Events API Webhook (R09: Secret未設定時は拒否 + タイムスタンプ検証)
 // ============================================================
 export async function handleSlackWebhook(env, rawBody, headers, { evaluateRules, runAiForMessage }) {
+  if (!env.SLACK_SIGNING_SECRET) {
+    return { status: 401, body: { error: 'slack_signing_secret_not_configured' } };
+  }
+
+  const tsStr = headers.get('X-Slack-Request-Timestamp') || '';
+  const sigHeader = headers.get('X-Slack-Signature') || '';
+  const tsNum = Number(tsStr);
+  if (!tsStr || Number.isNaN(tsNum) || Math.abs(Math.floor(Date.now() / 1000) - tsNum) > 300) {
+    return { status: 401, body: { error: 'slack_timestamp_expired' } };
+  }
+
+  const base = `v0:${tsStr}:${rawBody}`;
+  const expected = `v0=${bytesToHex(await hmacSha256(env.SLACK_SIGNING_SECRET, base))}`;
+  if (expected !== sigHeader) {
+    return { status: 401, body: { error: 'invalid_slack_signature' } };
+  }
+
   const payload = JSON.parse(rawBody || '{}');
   if (payload.type === 'url_verification') {
     return { status: 200, body: { challenge: payload.challenge } };
-  }
-
-  if (env.SLACK_SIGNING_SECRET) {
-    const ts = headers.get('X-Slack-Request-Timestamp') || '';
-    const sigHeader = headers.get('X-Slack-Signature') || '';
-    const base = `v0:${ts}:${rawBody}`;
-    const expected = `v0=${bytesToHex(await hmacSha256(env.SLACK_SIGNING_SECRET, base))}`;
-    if (expected !== sigHeader) return { status: 401, body: { error: 'invalid_slack_signature' } };
   }
 
   const ev = payload.event || {};

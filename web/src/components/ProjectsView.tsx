@@ -69,7 +69,10 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
   const [taskDueLocal, setTaskDueLocal] = useState('');
 
   const visibleProjects = showArchived ? archivedProjects : projects;
-  const selectedProject = visibleProjects.find((p) => p.id === selectedId) || projects.find((p) => p.id === selectedId) || null;
+  const isUnassigned = selectedId === '__unassigned__';
+  const selectedProject = isUnassigned
+    ? null
+    : visibleProjects.find((p) => p.id === selectedId) || projects.find((p) => p.id === selectedId) || null;
 
   useEffect(() => {
     if (showArchived) {
@@ -78,14 +81,22 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
   }, [showArchived, projects]);
 
   useEffect(() => {
-    if (window.innerWidth >= 900 && !selectedId && projects.length > 0) {
-      setSelectedId(projects[0].id);
+    if (window.innerWidth >= 900 && !selectedId) {
+      setSelectedId(projects.length > 0 ? projects[0].id : '__unassigned__');
     }
   }, [projects.length]);
 
   const loadDetail = useCallback(async (projId: string) => {
     setLoadingDetail(true);
     try {
+      if (projId === '__unassigned__') {
+        const tRes = await client.getTasks({ project_id: '__unassigned__' });
+        setProjMessages([]);
+        setProjTasks(tRes.tasks);
+        setProjRuns([]);
+        setDetailTab('tasks');
+        return;
+      }
       const [mRes, tRes, rRes] = await Promise.all([
         client.getMessages({ tab: 'all', projectId: projId }),
         client.getTasks({ project_id: projId }),
@@ -130,10 +141,10 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProject || !taskTitle.trim()) return;
+    if (!selectedId || !taskTitle.trim()) return;
     const dueMs = taskDueLocal ? new Date(taskDueLocal).getTime() : null;
     await client.createTask({
-      project_id: selectedProject.id,
+      project_id: isUnassigned ? null : selectedId,
       title: taskTitle.trim(),
       assignee_type: taskAssigneeType,
       assignee_label: taskAssigneeLabel.trim() || (taskAssigneeType === 'ai' ? 'AI' : '自分'),
@@ -141,21 +152,21 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
     });
     setTaskTitle('');
     setTaskDueLocal('');
-    await loadDetail(selectedProject.id);
+    await loadDetail(selectedId);
     await onRefreshProjects();
   };
 
   const handleTaskUpdate = async (taskId: string, patch: Partial<TaskItem>) => {
-    if (!selectedProject) return;
+    if (!selectedId) return;
     await client.updateTask(taskId, patch);
-    await loadDetail(selectedProject.id);
+    await loadDetail(selectedId);
     await onRefreshProjects();
   };
 
   const handleTaskDelete = async (taskId: string) => {
-    if (!selectedProject) return;
+    if (!selectedId) return;
     await client.deleteTask(taskId);
-    await loadDetail(selectedProject.id);
+    await loadDetail(selectedId);
     await onRefreshProjects();
   };
 
@@ -168,7 +179,7 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
   ];
 
   return (
-    <div className={`projects-layout ${selectedProject ? 'has-selection' : ''}`}>
+    <div className={`projects-layout ${selectedProject || isUnassigned ? 'has-selection' : ''}`}>
       {/* 左ペイン：プロジェクト一覧 */}
       <div className="list-pane">
         <div className="list-controls">
@@ -234,6 +245,19 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
         </div>
 
         <div className="message-list">
+          {/* UI#1: プロジェクト未指定の相談・連絡から生まれたタスクを必ず開ける入口 */}
+          <button
+            className={`message-card ${isUnassigned ? 'selected' : ''}`}
+            style={{ borderLeft: '4px solid #64748b' }}
+            onClick={() => setSelectedId('__unassigned__')}
+          >
+            <div className="row-between">
+              <strong style={{ fontSize: 14 }}>未分類タスク</strong>
+              <span className="badge badge-neutral">プロジェクト未指定</span>
+            </div>
+            <div className="tiny muted">プロジェクトを指定せずに作成したタスクやAI提案タスクを確認できます</div>
+          </button>
+
           {visibleProjects.length === 0 ? (
             <div className="empty-state">
               <FolderKanban size={28} className="muted" />
@@ -270,10 +294,10 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
 
       {/* 右ペイン：プロジェクト詳細 */}
       <div className="detail-wrapper">
-        {!selectedProject ? (
+        {!selectedProject && !isUnassigned ? (
           <div className="empty-detail desktop-only">
             <FolderKanban size={32} className="muted" />
-            <p>プロジェクトを選択すると、紐づく連絡・タスク・AI作業履歴を管理できます。</p>
+            <p>プロジェクトまたは「未分類タスク」を選択してください。</p>
           </div>
         ) : (
           <div className="detail-pane">
@@ -288,39 +312,43 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
                       width: 12,
                       height: 12,
                       borderRadius: '50%',
-                      background: selectedProject.color || '#4f46e5',
+                      background: selectedProject?.color || '#64748b',
                       display: 'inline-block',
                     }}
                   />
-                  <h2 className="detail-title">{selectedProject.name}</h2>
+                  <h2 className="detail-title">{selectedProject ? selectedProject.name : '未分類タスク'}</h2>
                 </div>
-                <button className="btn btn-secondary btn-sm" onClick={() => handleToggleArchive(selectedProject)}>
-                  <Archive size={13} /> {selectedProject.status === 'archived' ? '復元' : 'アーカイブ'}
-                </button>
+                {selectedProject && (
+                  <button className="btn btn-secondary btn-sm" onClick={() => handleToggleArchive(selectedProject)}>
+                    <Archive size={13} /> {selectedProject.status === 'archived' ? '復元' : 'アーカイブ'}
+                  </button>
+                )}
               </div>
-              {selectedProject.description && <p className="small muted" style={{ margin: 0 }}>{selectedProject.description}</p>}
+              {selectedProject?.description && <p className="small muted" style={{ margin: 0 }}>{selectedProject.description}</p>}
 
-              <div className="tabs-row" style={{ marginTop: 6 }}>
-                <button
-                  className={`tab-btn ${detailTab === 'messages' ? 'active' : ''}`}
-                  onClick={() => setDetailTab('messages')}
-                >
-                  <Inbox size={13} /> 連絡 ({projMessages.length})
-                </button>
-                <button
-                  className={`tab-btn ${detailTab === 'tasks' ? 'active' : ''}`}
-                  onClick={() => setDetailTab('tasks')}
-                >
-                  <CheckSquare size={13} /> タスク ({approvedTasks.length}
-                  {pendingTasks.length > 0 ? ` + 承認待ち${pendingTasks.length}` : ''})
-                </button>
-                <button
-                  className={`tab-btn ${detailTab === 'ai_runs' ? 'active' : ''}`}
-                  onClick={() => setDetailTab('ai_runs')}
-                >
-                  <Sparkles size={13} /> AI作業 ({projRuns.length})
-                </button>
-              </div>
+              {!isUnassigned && (
+                <div className="tabs-row" style={{ marginTop: 6 }}>
+                  <button
+                    className={`tab-btn ${detailTab === 'messages' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('messages')}
+                  >
+                    <Inbox size={13} /> 連絡 ({projMessages.length})
+                  </button>
+                  <button
+                    className={`tab-btn ${detailTab === 'tasks' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('tasks')}
+                  >
+                    <CheckSquare size={13} /> タスク ({approvedTasks.length}
+                    {pendingTasks.length > 0 ? ` + 承認待ち${pendingTasks.length}` : ''})
+                  </button>
+                  <button
+                    className={`tab-btn ${detailTab === 'ai_runs' ? 'active' : ''}`}
+                    onClick={() => setDetailTab('ai_runs')}
+                  >
+                    <Sparkles size={13} /> AI作業 ({projRuns.length})
+                  </button>
+                </div>
+              )}
             </div>
 
             {loadingDetail && <div className="small muted">読み込み中…</div>}

@@ -11,7 +11,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { buildPairingUrl, client, getServerConfig, saveServerConfig } from '../api/client';
+import { client, getServerConfig, saveServerConfig } from '../api/client';
 import type { Connector, ImportanceRule, UserProfile } from '../types';
 import { formatLocalTime } from './MessageDetail';
 
@@ -216,20 +216,25 @@ export const SettingsView: React.FC<Props> = ({
           </button>
         </form>
         {connFeedback && <div className="small muted">{connFeedback}</div>}
-        {serverUrl && (
-          <div className="row-between" style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+        {mode === 'live' && (
+          <div className="row-between" style={{ paddingTop: 6, borderTop: '1px solid var(--border)', flexWrap: 'wrap' }}>
             <span className="tiny muted">
-              スマホ（iPhone）では下のリンクを開くだけでURL・トークン入力なしで自動接続できます
+              スマホ（iPhone）へは5分間・1回限りの安全なワンタップ接続リンクを発行できます
             </span>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               onClick={async () => {
-                await navigator.clipboard.writeText(buildPairingUrl());
-                setConnFeedback('スマホ用ワンタップ接続リンクをコピーしました（iPhoneのSafariで開くだけで自動接続されます）');
+                try {
+                  const link = await client.createPairingUrl();
+                  await navigator.clipboard.writeText(link);
+                  setConnFeedback('スマホ用ワンタップ接続リンク（5分間有効・1回限り）をコピーしました');
+                } catch (err) {
+                  setConnFeedback(`リンク発行エラー: ${(err as Error).message}`);
+                }
               }}
             >
-              スマホ用ワンタップリンクをコピー
+              スマホ用ワンタップリンクを発行＆コピー
             </button>
           </div>
         )}
@@ -312,7 +317,7 @@ export const SettingsView: React.FC<Props> = ({
 
                   <div className="provider-checks tiny">
                     <span className="muted">送信許可AI:</span>
-                    {['openai', 'gemini', 'claude'].map((p) => (
+                    {['cloudflare', 'openai', 'gemini', 'claude'].map((p) => (
                       <label key={p} className="chip-check">
                         <input
                           type="checkbox"

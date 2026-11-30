@@ -130,16 +130,6 @@ async function runAiForMessage(env, messageId, manualTrigger) {
   const jobId = `job-${crypto.randomUUID().slice(0, 12)}`;
   const now = new Date().toISOString();
 
-  if (user.monthly_spend_usd >= user.monthly_budget_usd) {
-    await env.DB.prepare(
-      `INSERT INTO ai_jobs (id, user_id, target_type, target_id, target_version, idempotency_key, status, status_reason, created_at, updated_at)
-       VALUES (?, ?, 'message', ?, ?, ?, 'blocked', '月間AI利用上限に到達したため保留しました', ?, ?)`
-    )
-      .bind(jobId, OWNER_ID, messageId, msg.content_version, idempotencyKey, now, now)
-      .run();
-    return getJobWithSteps(env, jobId);
-  }
-
   await env.DB.prepare(
     `INSERT INTO ai_jobs (id, user_id, target_type, target_id, target_version, idempotency_key, status, status_reason, project_id, created_at, updated_at)
      VALUES (?, ?, 'message', ?, ?, ?, 'running', '', ?, ?, ?)`
@@ -147,10 +137,13 @@ async function runAiForMessage(env, messageId, manualTrigger) {
     .bind(jobId, OWNER_ID, messageId, msg.content_version, idempotencyKey, msg.project_id || null, now, now)
     .run();
 
+  // R04: 連絡元に明示許可されたAI事業者リストのみを渡す（cloudflareを無条件追加しない）
+  const allowedProviders = safeJsonParse(msg.allowed_ai_providers, []);
+
   const job = await executeAiPipeline(env, {
     jobId,
     user,
-    allowedProviders: [...new Set([...safeJsonParse(msg.allowed_ai_providers, ['openai', 'gemini']), 'cloudflare'])],
+    allowedProviders,
     ctx: {
       isConsult: false,
       senderName: msg.sender_name,
@@ -171,17 +164,100 @@ async function runAiForMessage(env, messageId, manualTrigger) {
   return job;
 }
 
-async function runMaintenance(env) {
+// R10: 通知イベントの重複抑止付き永続化＆Web Push配信
+async function dispatchWorkerPush(env, { eventId, kind, targetMessageId }) {
+  const { results: subs } = await env.DB.prepare('SELECT id, endpoint, keys_json FROM push_subscriptions WHERE user_id = ?')
+    .bind(OWNER_ID)
+    .all();
+  const now = new Date().toISOString();
+  const dispatched = [];
+
+  for (const sub of subs) {
+    const eventKey = `${eventId}::${sub.endpoint}`;
+    const existing = await env.DB.prepare('SELECT id FROM notification_schedules WHERE event_key = ?').bind(eventKey).first();
+    if (existing) continue;
+
+    const scheduleId = `notif-${crypto.randomUUID().slice(0, 12)}`;
+    await env.DB.prepare(
+      `INSERT INTO notification_schedules (id, user_id, event_key, subscription_endpoint, kind, target_message_id, scheduled_at, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`
+    )
+      .bind(scheduleId, OWNER_ID, eventKey, sub.endpoint, kind, targetMessageId || null, now)
+      .run();
+
+    // ロック画面プライバシー保護: 本文は含めない
+    const headers = {
+      TTL: '86400',
+      Urgency: 'high',
+      Topic: eventId.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '_'),
+    };
+    if (env.VAPID_PUBLIC_KEY) {
+      headers['X-RelayDesk-Vapid'] = env.VAPID_PUBLIC_KEY;
+    }
+
+    try {
+      const res = await fetch(sub.endpoint, {
+        method: 'POST',
+        headers,
+      });
+      if (res.status === 404 || res.status === 410) {
+        await env.DB.prepare('DELETE FROM push_subscriptions WHERE id = ?').bind(sub.id).run();
+        await env.DB.prepare('UPDATE notification_schedules SET status = ?, error_code = ? WHERE id = ?')
+          .bind('failed', `expired_${res.status}`, scheduleId)
+          .run();
+      } else if (res.ok || res.status === 201 || res.status === 202) {
+        await env.DB.prepare('UPDATE notification_schedules SET status = ?, sent_at = ? WHERE id = ?')
+          .bind('sent', new Date().toISOString(), scheduleId)
+          .run();
+      } else {
+        await env.DB.prepare('UPDATE notification_schedules SET status = ?, error_code = ? WHERE id = ?')
+          .bind('failed', `http_${res.status}`, scheduleId)
+          .run();
+      }
+    } catch (e) {
+      await env.DB.prepare('UPDATE notification_schedules SET status = ?, error_code = ? WHERE id = ?')
+        .bind('failed', String(e.message || 'push_network_error').slice(0, 64), scheduleId)
+        .run();
+    }
+    dispatched.push({ scheduleId, endpoint: sub.endpoint });
+  }
+  return dispatched;
+}
+
+async function wakeDueSnoozes(env, sendPush = true) {
+  const nowIso = new Date().toISOString();
+  const { results: dueRows } = await env.DB.prepare(
+    `SELECT message_id, snooze_until FROM message_states
+     WHERE user_id = ? AND status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?`
+  )
+    .bind(OWNER_ID, nowIso)
+    .all();
+
+  for (const row of dueRows) {
+    await env.DB.prepare(
+      `UPDATE message_states SET status = 'action_required', snooze_until = NULL, version = version + 1, updated_at = ?
+       WHERE message_id = ?`
+    )
+      .bind(nowIso, row.message_id)
+      .run();
+
+    if (sendPush) {
+      await dispatchWorkerPush(env, {
+        eventId: `snooze:${row.message_id}:${row.snooze_until}`,
+        kind: 'snooze_wakeup',
+        targetMessageId: row.message_id,
+      });
+    }
+  }
+  return dueRows.length;
+}
+
+async function runMaintenance(env, { includeGmailSync = true } = {}) {
   const nowIso = new Date().toISOString();
   const nowMs = Date.now();
 
-  // 1. 「あとで」期限到来の復帰
-  await env.DB.prepare(
-    `UPDATE message_states SET status = 'action_required', snooze_until = NULL, version = version + 1, updated_at = ?
-     WHERE status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?`
-  )
-    .bind(nowIso, nowIso)
-    .run();
+  // 1. 「あとで」期限到来の復帰＋Push配信 (R10)
+  await wakeDueSnoozes(env, true);
 
   // 2. Windows常駐アプリの生存信号監視
   const { results: winConns } = await env.DB.prepare(
@@ -209,12 +285,14 @@ async function runMaintenance(env) {
     }
   }
 
-  // 3. 接続済みGmailの定期差分同期（PC停止中もCloudflareから継続）
-  const { results: gmailConns } = await env.DB.prepare(
-    `SELECT id FROM connectors WHERE provider = 'gmail' AND enabled = 1 AND encrypted_credentials IS NOT NULL`
-  ).all();
-  for (const gc of gmailConns) {
-    await syncGmailInWorker(env, gc.id, { evaluateRules, runAiForMessage });
+  // 3. 接続済みGmailの定期差分同期（Cron実行時のみ）
+  if (includeGmailSync) {
+    const { results: gmailConns } = await env.DB.prepare(
+      `SELECT id FROM connectors WHERE provider = 'gmail' AND enabled = 1 AND encrypted_credentials IS NOT NULL`
+    ).all();
+    for (const gc of gmailConns) {
+      await syncGmailInWorker(env, gc.id, { evaluateRules, runAiForMessage });
+    }
   }
 }
 
@@ -267,10 +345,10 @@ export default {
     if (url.pathname === '/api/connectors/gmail/oauth/callback' && request.method === 'GET') {
       try {
         const code = url.searchParams.get('code');
-        const state = url.searchParams.get('state') || 'conn-gmail-main';
+        const state = url.searchParams.get('state') || '';
         if (!code) return new Response('Missing code', { status: 400 });
-        await handleGmailOAuthCallback(env, url.origin, code, state);
-        await syncGmailInWorker(env, state, { evaluateRules, runAiForMessage });
+        const cb = await handleGmailOAuthCallback(env, url.origin, code, state);
+        await syncGmailInWorker(env, cb.connectorId, { evaluateRules, runAiForMessage });
         return new Response(
           '<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px"><h2>Gmail連携が完了しました</h2><p>このタブを閉じて RelayDesk へ戻ってください。</p></body>',
           { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
@@ -278,6 +356,19 @@ export default {
       } catch (e) {
         return new Response(`Gmail OAuth Error: ${e.message}`, { status: 400 });
       }
+    }
+
+    // R11: 短期ワンタイムペアリングコード交換（未認証の新規端末から1回限り交換）
+    if (url.pathname === '/api/auth/exchange-pairing' && request.method === 'POST') {
+      const b = await request.json();
+      const code = String(b.code || '').trim();
+      if (!code) return json({ error: 'missing_code' }, 400);
+      const row = await env.DB.prepare('SELECT * FROM pairing_codes WHERE code = ?').bind(code).first();
+      if (!row || Number(row.expires_at) < Date.now()) {
+        return json({ error: 'invalid_or_expired_code' }, 401);
+      }
+      await env.DB.prepare('DELETE FROM pairing_codes WHERE code = ?').bind(code).run();
+      return json({ token: env.DEMO_API_TOKEN || '' });
     }
 
     // Windows常駐アプリからのエンドポイント
@@ -393,35 +484,79 @@ export default {
       return json({ user: await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(OWNER_ID).first() });
     }
 
-    // /api/messages
+    // R11: 短期ワンタイムペアリングコード発行（5分間有効・1回限り）
+    if (url.pathname === '/api/auth/pairing-code' && request.method === 'POST') {
+      const bytes = new Uint8Array(18);
+      crypto.getRandomValues(bytes);
+      const code = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+      const expiresAt = Date.now() + 5 * 60_000;
+      await env.DB.prepare('DELETE FROM pairing_codes WHERE expires_at < ?').bind(Date.now()).run();
+      await env.DB.prepare('INSERT INTO pairing_codes (code, user_id, expires_at) VALUES (?, ?, ?)')
+        .bind(code, OWNER_ID, expiresAt)
+        .run();
+      return json({ code, expiresAt });
+    }
+
+    // /api/messages (R07: WHERE条件をLIMITより前に適用 + ページ送り / UI#6: 閲覧時にGmail同期を走らせない)
     if (url.pathname === '/api/messages' && request.method === 'GET') {
-      await runMaintenance(env);
+      await wakeDueSnoozes(env, false);
       const tab = url.searchParams.get('tab') || 'all';
       const connectorId = url.searchParams.get('connectorId') || '';
       const projectId = url.searchParams.get('projectId') || '';
-      const q = (url.searchParams.get('q') || '').toLowerCase();
+      const q = (url.searchParams.get('q') || '').trim();
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
+      const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
+
+      const where = ['m.user_id = ?'];
+      const binds = [OWNER_ID];
+
+      if (connectorId) {
+        where.push('m.connector_id = ?');
+        binds.push(connectorId);
+      }
+      if (projectId) {
+        where.push('m.project_id = ?');
+        binds.push(projectId);
+      }
+      if (tab === 'important') {
+        where.push('(s.manual_important = 1 OR (s.manual_important IS NULL AND (s.rule_important = 1 OR s.ai_important = 1)))');
+      } else if (tab === 'action_required') {
+        where.push(`s.status = 'action_required'`);
+      } else if (tab === 'snoozed') {
+        where.push(`s.status = 'snoozed'`);
+      } else if (tab === 'done') {
+        where.push(`s.status = 'done'`);
+      }
+      if (q) {
+        const like = `%${q.toLowerCase()}%`;
+        where.push('(LOWER(m.sender_name) LIKE ? OR LOWER(m.conversation_name) LIKE ? OR LOWER(m.body) LIKE ?)');
+        binds.push(like, like, like);
+      }
+
+      const whereSql = where.join(' AND ');
+      const countRow = await env.DB.prepare(
+        `SELECT COUNT(*) as total FROM messages m JOIN message_states s ON s.message_id = m.id WHERE ${whereSql}`
+      )
+        .bind(...binds)
+        .first();
 
       const { results: rows } = await env.DB.prepare(
         `SELECT m.*, c.provider, c.account_label, c.ai_enabled, c.status as connector_status,
                 s.status as user_status, s.snooze_until, s.manual_important,
                 s.rule_important, s.rule_reason, s.ai_important, s.ai_important_reason, s.version as state_version
          FROM messages m JOIN connectors c ON c.id = m.connector_id JOIN message_states s ON s.message_id = m.id
-         WHERE m.user_id = ? ORDER BY m.occurred_at DESC LIMIT 100`
+         WHERE ${whereSql}
+         ORDER BY
+           CASE WHEN (s.manual_important = 1 OR (s.manual_important IS NULL AND (s.rule_important = 1 OR s.ai_important = 1))) AND s.status != 'done' THEN 0 ELSE 1 END,
+           m.occurred_at DESC
+         LIMIT ? OFFSET ?`
       )
-        .bind(OWNER_ID)
+        .bind(...binds, limit, offset)
         .all();
 
       const list = [];
       for (const r of rows) {
         const imp = resolveImportance(r);
-        if (connectorId && r.connector_id !== connectorId) continue;
-        if (projectId && r.project_id !== projectId) continue;
-        if (tab === 'important' && !imp.important) continue;
-        if (tab === 'action_required' && r.user_status !== 'action_required') continue;
-        if (tab === 'snoozed' && r.user_status !== 'snoozed') continue;
-        if (tab === 'done' && r.user_status !== 'done') continue;
-        if (q && !`${r.sender_name} ${r.conversation_name} ${r.body}`.toLowerCase().includes(q)) continue;
-
         const latestJob = await env.DB.prepare(
           `SELECT id, status, status_reason, summary_json, total_api_calls, estimated_cost_usd, actual_cost_usd, cost_mode, updated_at
            FROM ai_jobs WHERE target_type = 'message' AND target_id = ? ORDER BY created_at DESC LIMIT 1`
@@ -434,18 +569,11 @@ export default {
           effective_important: imp.important,
           importance_source: imp.source,
           importance_reason: imp.reason,
-          latest_ai_job: latestJob ? { ...latestJob, summary: latestJob.summary_json ? JSON.parse(latestJob.summary_json) : null } : null,
+          latest_ai_job: latestJob ? { ...latestJob, summary: safeJsonParse(latestJob.summary_json, null) } : null,
         });
       }
 
-      list.sort((a, b) => {
-        const at = a.effective_important && a.user_status !== 'done' ? 1 : 0;
-        const bt = b.effective_important && b.user_status !== 'done' ? 1 : 0;
-        if (at !== bt) return bt - at;
-        return new Date(b.occurred_at).getTime() - new Date(a.occurred_at).getTime();
-      });
-
-      return json({ messages: list });
+      return json({ messages: list, total_count: Number(countRow?.total || 0), limit, offset });
     }
 
     // /api/messages/:id
@@ -678,7 +806,7 @@ export default {
         sql += ' AND status = ?';
         binds.push(status);
       }
-      sql += ' ORDER BY CASE WHEN approval_status = "pending" THEN 0 ELSE 1 END, COALESCE(due_at, 9999999999999) ASC, created_at DESC';
+      sql += ` ORDER BY CASE WHEN approval_status = 'pending' THEN 0 ELSE 1 END, COALESCE(due_at, 9999999999999) ASC, created_at DESC`;
       const { results } = await env.DB.prepare(sql).bind(...binds).all();
       return json({ tasks: results });
     }
@@ -747,10 +875,10 @@ export default {
       return json({ ok: true });
     }
 
-    // /api/connectors
+    // /api/connectors (UI#7: encrypted_credentials/refresh_tokenを絶対に返さない / UI#6: 閲覧時にGmail同期を走らせない)
+    const CONNECTOR_SAFE_COLS = `id, user_id, provider, account_label, ingest_method, scope_description, status, status_reason, cursor, last_sync_at, last_heartbeat_at, gap_start_at, gap_end_at, ai_enabled, allowed_ai_providers, enabled, created_at, updated_at, CASE WHEN encrypted_credentials IS NOT NULL THEN 1 ELSE 0 END as has_credentials`;
     if (url.pathname === '/api/connectors' && request.method === 'GET') {
-      await runMaintenance(env);
-      const { results } = await env.DB.prepare('SELECT * FROM connectors WHERE user_id = ? ORDER BY created_at ASC')
+      const { results } = await env.DB.prepare(`SELECT ${CONNECTOR_SAFE_COLS} FROM connectors WHERE user_id = ? ORDER BY created_at ASC`)
         .bind(OWNER_ID)
         .all();
       return json({ connectors: results.map((c) => ({ ...c, allowed_ai_providers: safeJsonParse(c.allowed_ai_providers, ['openai', 'gemini']) })) });
@@ -775,8 +903,8 @@ export default {
           id
         )
         .run();
-      const upd = await env.DB.prepare('SELECT * FROM connectors WHERE id = ?').bind(id).first();
-      return json({ connector: { ...upd, allowed_ai_providers: JSON.parse(upd.allowed_ai_providers || '[]') } });
+      const upd = await env.DB.prepare(`SELECT ${CONNECTOR_SAFE_COLS} FROM connectors WHERE id = ?`).bind(id).first();
+      return json({ connector: { ...upd, allowed_ai_providers: safeJsonParse(upd.allowed_ai_providers, []) } });
     }
 
     const connDelMatch = url.pathname.match(/^\/api\/connectors\/([^/]+)\/data$/);
@@ -792,7 +920,7 @@ export default {
         return json({ error: 'GMAIL_CLIENT_ID が未設定です（Cloudflare Secrets に設定してください）' }, 400);
       }
       const cid = url.searchParams.get('connectorId') || 'conn-gmail-main';
-      return json({ authUrl: buildGmailAuthUrl(env, url.origin, cid) });
+      return json({ authUrl: await buildGmailAuthUrl(env, url.origin, cid) });
     }
 
     const connSyncMatch = url.pathname.match(/^\/api\/connectors\/([^/]+)\/sync$/);
@@ -892,13 +1020,40 @@ export default {
 };
 
 async function runConsultTurn(env, threadId, content) {
-  const t = await env.DB.prepare('SELECT * FROM consult_threads WHERE id = ?').bind(threadId).first();
+  const t = await env.DB.prepare('SELECT * FROM consult_threads WHERE id = ? AND user_id = ?').bind(threadId, OWNER_ID).first();
   const user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(OWNER_ID).first();
   const now = new Date().toISOString();
   const uTurnId = `turn-${crypto.randomUUID().slice(0, 10)}`;
   await env.DB.prepare('INSERT INTO consult_turns (id, thread_id, role, content, ai_job_id, created_at) VALUES (?, ?, ?, ?, NULL, ?)')
     .bind(uTurnId, threadId, 'user', content, now)
     .run();
+
+  // R05: 参照連絡の本文を「所有者・AI許可」を再検査して取得しプロンプトへ組み込む
+  const refIds = safeJsonParse(t.referenced_message_ids, []);
+  const refTexts = [];
+  for (const mid of refIds) {
+    const m = await env.DB.prepare(
+      `SELECT m.id, m.sender_name, m.conversation_name, m.body, c.ai_enabled
+       FROM messages m JOIN connectors c ON c.id = m.connector_id
+       WHERE m.id = ? AND m.user_id = ?`
+    )
+      .bind(mid, OWNER_ID)
+      .first();
+    if (m && m.ai_enabled === 1) {
+      refTexts.push(`[参照連絡 id=${m.id}] ${m.conversation_name} (${m.sender_name}): ${m.body}`);
+    }
+  }
+
+  // 直近の会話履歴も引き継ぐ
+  const { results: prevTurns } = await env.DB.prepare(
+    `SELECT role, content FROM consult_turns WHERE thread_id = ? AND id != ? ORDER BY created_at DESC LIMIT 6`
+  )
+    .bind(threadId, uTurnId)
+    .all();
+  const historyText = prevTurns
+    .reverse()
+    .map((pt) => `${pt.role === 'user' ? 'ユーザー' : 'AI'}: ${pt.content}`)
+    .join('\n');
 
   const decisions = safeJsonParse(t.decisions, []);
   const jobId = `job-${crypto.randomUUID().slice(0, 12)}`;
@@ -913,22 +1068,44 @@ async function runConsultTurn(env, threadId, content) {
     jobId,
     user,
     allowedProviders: ['openai', 'gemini', 'claude', 'cloudflare'],
-    ctx: { isConsult: true, text: content, decisions, isImportantMarked: false },
+    ctx: { isConsult: true, text: content, refTexts, historyText, decisions, isImportantMarked: false },
     inputRef: `consult:${threadId}:${uTurnId}`,
     forceOrganize: true,
   });
 
-  // AIが構造化したタスク候補があれば「承認待ち (approval_status='pending', created_by='ai')」として登録
+  // R06: 確認モデルの結果（verified=false / corrected_deadlines）をタスク候補へ反映
   const createdTasks = [];
   const suggested = job?.summary?.organize?.suggested_tasks || [];
+  const verify = job?.summary?.verify || null;
+  const verifyFlagged = Boolean(verify && (verify.verified === false || (verify.issues && verify.issues.length > 0)));
+  const correctedDeadlines = verify?.corrected_deadlines || [];
   const nowMs = Date.now();
-  for (const st of suggested.slice(0, 6)) {
+
+  for (let i = 0; i < Math.min(suggested.length, 6); i++) {
+    const st = suggested[i];
     if (!st.title) continue;
     let dueAt = null;
-    if (st.due_iso_jst) {
+    let detail = st.detail || '';
+
+    const corr = correctedDeadlines[i] || correctedDeadlines[0] || null;
+    if (verifyFlagged) {
+      const issueNote = (verify.issues || []).join(' / ');
+      const corrNote = corr
+        ? `確認モデル訂正候補: ${corr.resolved_iso || corr.raw_text || '未確定'} (${corr.reason || '要確認'})`
+        : '';
+      detail = [detail, `【要確認】整理案期限: ${st.due_iso_jst || 'なし'}`, corrNote, issueNote].filter(Boolean).join('\n');
+      // 照合不一致・曖昧時は自動確定せず、明確な訂正ISOがある場合のみ候補として採用するか未確定(null)にする
+      if (corr && corr.resolved_iso && corr.needs_confirmation === false) {
+        const parsedCorr = Date.parse(corr.resolved_iso);
+        if (!Number.isNaN(parsedCorr)) dueAt = parsedCorr;
+      } else {
+        dueAt = null;
+      }
+    } else if (st.due_iso_jst) {
       const parsed = Date.parse(st.due_iso_jst);
       if (!Number.isNaN(parsed)) dueAt = parsed;
     }
+
     const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
     await env.DB.prepare(
       `INSERT INTO tasks (id, user_id, project_id, title, detail, assignee_type, assignee_label, due_at, status, approval_status, source_message_id, created_by, created_at, updated_at)
@@ -939,7 +1116,7 @@ async function runConsultTurn(env, threadId, content) {
         OWNER_ID,
         t.project_id || null,
         st.title,
-        st.detail || '',
+        detail,
         st.assignee_type === 'ai' ? 'ai' : 'human',
         st.assignee_label || '自分',
         dueAt,
@@ -947,12 +1124,18 @@ async function runConsultTurn(env, threadId, content) {
         nowMs
       )
       .run();
-    createdTasks.push({ id: taskId, title: st.title, assignee_label: st.assignee_label || '自分', due_at: dueAt });
+    createdTasks.push({ id: taskId, title: st.title, assignee_label: st.assignee_label || '自分', due_at: dueAt, needs_confirmation: verifyFlagged });
   }
 
-  let reply = job?.summary?.organize?.summary || job?.summary?.triage?.one_line_summary || 'AI処理が完了しませんでした。';
+  let reply =
+    job?.status === 'blocked'
+      ? job.status_reason || 'AI処理が保留されました。'
+      : job?.summary?.organize?.summary || job?.summary?.triage?.one_line_summary || job?.status_reason || 'AI処理が完了しませんでした。';
   if (createdTasks.length > 0) {
-    reply += `\n\n【承認待ちタスクを ${createdTasks.length} 件生成しました】プロジェクトの「タスク」タブから承認または却下できます。`;
+    reply += `\n\n【承認待ちタスクを ${createdTasks.length} 件生成しました】プロジェクト（または未分類タスク）の「タスク」タブから承認または却下できます。`;
+    if (verifyFlagged) {
+      reply += '\n（※確認モデルにより期限・内容に要確認箇所が検出されたため、承認時に期限を確認してください）';
+    }
   } else if (/タスク|担当|期限/.test(content) && job?.status === 'completed') {
     reply += '\n\n（※構造化タスクの抽出条件に一致する項目がなかったため、自動タスク化は行っていません）';
   }

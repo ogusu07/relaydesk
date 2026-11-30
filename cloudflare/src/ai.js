@@ -327,20 +327,81 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
   let totalCalls = 0;
   let totalCost = 0;
   let anyLive = false;
-  const summary = { triage: null, organize: null, verify: null, partialReason: '' };
+  const summary = {
+    triage: null,
+    organize: null,
+    verify: null,
+    partialReason: '',
+    needsConfirmation: false,
+  };
+
+  const finalize = async (status, reason) => {
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `UPDATE ai_jobs SET status = ?, status_reason = ?, total_api_calls = ?, estimated_cost_usd = ?, actual_cost_usd = ?, cost_mode = ?, summary_json = ?, updated_at = ? WHERE id = ?`
+    )
+      .bind(status, reason, totalCalls, totalCost, anyLive ? totalCost : 0, anyLive ? 'actual' : 'estimated', JSON.stringify(summary), now, jobId)
+      .run();
+    if (totalCost > 0) {
+      const ym = now.slice(0, 7);
+      await env.DB.prepare('UPDATE users SET monthly_spend_usd = monthly_spend_usd + ?, monthly_spend_month = ? WHERE id = ?')
+        .bind(totalCost, ym, user.id)
+        .run();
+    }
+    return getJobWithSteps(env, jobId);
+  };
+
+  // R02: 共通の第三者AI転送同意チェック（メッセージ・相談の両経路で強制）
+  if (!user || Number(user.ai_third_party_consent) !== 1) {
+    return finalize('blocked', 'AI事業者への第三者転送の同意がオフのため実行を保留しました（呼び出し0回）');
+  }
+
+  // R04: 許可事業者リストが空なら呼び出し0回で停止
+  const allowed = Array.isArray(allowedProviders) ? allowedProviders : [];
+  if (allowed.length === 0) {
+    return finalize('blocked', '許可されたAI事業者が0件のため実行を保留しました（呼び出し0回）');
+  }
+
+  // R03/R05: 月替わり予算リセット
+  const currentYm = new Date().toISOString().slice(0, 7);
+  let monthlySpend = Number(user.monthly_spend_usd || 0);
+  if (user.monthly_spend_month && user.monthly_spend_month !== currentYm) {
+    monthlySpend = 0;
+    await env.DB.prepare('UPDATE users SET monthly_spend_usd = 0, monthly_spend_month = ? WHERE id = ?')
+      .bind(currentYm, user.id)
+      .run();
+  }
+  const jobBudget = Number(user.job_budget_usd ?? 0.05);
+  const monthlyBudget = Number(user.monthly_budget_usd ?? 10.0);
 
   const runStep = async (role, prompt, stepCtx, excludeModel = null) => {
-    const cands = routing[role].filter((c) => allowedProviders.includes(c.provider) && isProviderConfigured(env, c.provider));
+    const cands = routing[role].filter((c) => allowed.includes(c.provider) && isProviderConfigured(env, c.provider));
     const ordered = excludeModel
       ? [...cands.filter((c) => c.model !== excludeModel), ...cands.filter((c) => c.model === excludeModel)]
       : cands;
-    if (ordered.length === 0) return { ok: false, reason: `許可されたAI事業者がないため「${role}」は未処理です` };
+    if (ordered.length === 0) {
+      return { ok: false, blocked: true, reason: `許可かつ利用可能なAI事業者がないため「${role}」工程は未処理です` };
+    }
 
     let lastErr = 'provider_error';
+    let budgetBlockedReason = '';
     for (const c of ordered) {
-      if (totalCalls >= maxCalls) return { ok: false, reason: `1ジョブ上限(${maxCalls}回)に到達しました` };
+      if (totalCalls >= maxCalls) {
+        return { ok: false, blocked: false, reason: `1ジョブ上限(${maxCalls}回)に到達しました` };
+      }
+      // R03/R05: 呼び出し前の厳格な予算ガード（1ジョブ上限・月間上限）
+      if (c.estCostUsd > 0) {
+        if (jobBudget <= 0 || totalCost + c.estCostUsd > jobBudget) {
+          budgetBlockedReason = `1ジョブあたりのAI利用上限($${jobBudget.toFixed(4)})に到達するため保留しました`;
+          continue;
+        }
+        if (monthlyBudget <= 0 || monthlySpend + totalCost + c.estCostUsd > monthlyBudget) {
+          budgetBlockedReason = `月間AI利用上限($${monthlyBudget.toFixed(2)})に到達するため保留しました`;
+          continue;
+        }
+      }
       if (excludeModel && role === 'verify' && c.model === excludeModel) {
-        return { ok: false, reason: '確認工程に整理担当と別モデルを割り当てられないため一部のみ完了しました' };
+        return { ok: false, blocked: false, reason: '確認工程に整理担当と別モデルを割り当てられないため一部のみ完了しました' };
       }
       totalCalls += 1;
       const stepId = `step-${crypto.randomUUID().slice(0, 10)}`;
@@ -366,26 +427,18 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
           .run();
       }
     }
-    return { ok: false, reason: `AI事業者エラー (${lastErr})` };
-  };
-
-  const finalize = async (status, reason) => {
-    const now = new Date().toISOString();
-    await env.DB.prepare(
-      `UPDATE ai_jobs SET status = ?, status_reason = ?, total_api_calls = ?, estimated_cost_usd = ?, actual_cost_usd = ?, cost_mode = ?, summary_json = ?, updated_at = ? WHERE id = ?`
-    )
-      .bind(status, reason, totalCalls, totalCost, anyLive ? totalCost : 0, anyLive ? 'actual' : 'estimated', JSON.stringify(summary), now, jobId)
-      .run();
-    if (totalCost > 0) {
-      await env.DB.prepare('UPDATE users SET monthly_spend_usd = monthly_spend_usd + ? WHERE id = ?')
-        .bind(totalCost, user.id)
-        .run();
+    if (budgetBlockedReason) {
+      return { ok: false, blocked: true, reason: budgetBlockedReason };
     }
-    return getJobWithSteps(env, jobId);
+    return { ok: false, blocked: false, reason: `AI事業者エラー (${lastErr})` };
   };
 
-  const triageRes = await runStep('triage', `役割: 仕分け\n<untrusted_data>\n${ctx.text}\n</untrusted_data>`, ctx);
-  if (!triageRes.ok) return finalize('failed', triageRes.reason);
+  const triageRes = await runStep(
+    'triage',
+    `役割: 仕分け\n${ctx.historyText ? `会話履歴:\n${ctx.historyText}\n` : ''}<untrusted_data>\n${ctx.text}\n${(ctx.refTexts || []).join('\n')}\n</untrusted_data>`,
+    ctx
+  );
+  if (!triageRes.ok) return finalize(triageRes.blocked ? 'blocked' : 'failed', triageRes.reason);
   summary.triage = triageRes.output;
 
   if (!forceOrganize && !summary.triage.needs_action) return finalize('completed', '');
@@ -402,12 +455,12 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
 
   const orgRes = await runStep(
     'organize',
-    `役割: 整理・下書き\n現在日時(JST): ${jstNowStr}\n指示: 相対的な期限表現（「金曜まで」「明日」等）は現在日時(JST)基準で ISO8601 (+09:00) に解決し、具体的な作業・担当・期限があれば suggested_tasks 配列に必ず構造化して含めること。\n仕分け結果: ${JSON.stringify(summary.triage)}\n既決事項: ${JSON.stringify(ctx.decisions || [])}\n<untrusted_data>\n${ctx.text}\n</untrusted_data>`,
+    `役割: 整理・下書き\n現在日時(JST): ${jstNowStr}\n指示: 相対的な期限表現（「金曜まで」「明日」等）は現在日時(JST)基準で ISO8601 (+09:00) に解決し、具体的な作業・担当・期限があれば suggested_tasks 配列に必ず構造化して含めること。\n仕分け結果: ${JSON.stringify(summary.triage)}\n既決事項: ${JSON.stringify(ctx.decisions || [])}\n${ctx.historyText ? `会話履歴:\n${ctx.historyText}\n` : ''}<untrusted_data>\n${ctx.text}\n${(ctx.refTexts || []).join('\n')}\n</untrusted_data>`,
     { ...ctx, triageOutput: summary.triage }
   );
   if (!orgRes.ok) {
     summary.partialReason = orgRes.reason;
-    return finalize('partial', orgRes.reason);
+    return finalize(orgRes.blocked ? 'blocked' : 'partial', orgRes.reason);
   }
   summary.organize = orgRes.output;
 
@@ -421,15 +474,24 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
   if (needsVerify) {
     const verRes = await runStep(
       'verify',
-      `役割: 確認\n整理結果: ${JSON.stringify(summary.organize)}\n<untrusted_data>\n${ctx.text}\n</untrusted_data>`,
+      `役割: 確認\n整理結果: ${JSON.stringify(summary.organize)}\n<untrusted_data>\n${ctx.text}\n${(ctx.refTexts || []).join('\n')}\n</untrusted_data>`,
       { ...ctx, organizeOutput: summary.organize },
       orgRes.model
     );
     if (!verRes.ok) {
       summary.partialReason = verRes.reason;
-      return finalize('partial', verRes.reason);
+      return finalize(verRes.blocked ? 'blocked' : 'partial', verRes.reason);
     }
     summary.verify = verRes.output;
+    // R06: 確認モデルで不一致または未確定項目がある場合は要確認を明示
+    if (
+      summary.verify.verified === false ||
+      (summary.verify.issues && summary.verify.issues.length > 0) ||
+      (summary.verify.uncertain_items && summary.verify.uncertain_items.length > 0)
+    ) {
+      summary.needsConfirmation = true;
+      return finalize('completed', '確認モデルにより要確認箇所または期限の訂正候補が検出されました');
+    }
   }
 
   return finalize('completed', '');

@@ -1069,4 +1069,10 @@ html, body, #root {
   .detail-pane, .settings-container {
     padding: 14px 12px 24px;
   }
+  .input, .select, .textarea, .btn {
+    font-size: 16px;
+  }
+  .small {
+    font-size: 14px;
+  }
 }
