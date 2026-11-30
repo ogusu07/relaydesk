@@ -21,7 +21,8 @@ type NavView = 'inbox' | 'projects' | 'consult' | 'settings';
 
 export const App: React.FC = () => {
   const [nav, setNav] = useState<NavView>('inbox');
-  const [mode, setMode] = useState<'live' | 'demo'>('demo');
+  const [mode, setMode] = useState<'live' | 'demo' | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [vapidPublicKey, setVapidPublicKey] = useState('');
   const [liveProviders, setLiveProviders] = useState<Record<string, boolean>>({});
@@ -90,6 +91,8 @@ export const App: React.FC = () => {
       } else {
         setLoadError(`読み込みエラー: ${(err as Error).message}`);
       }
+    } finally {
+      setAuthChecking(false);
     }
   }, [tab, connectorFilter, searchQuery, selectedId, activeThread?.id]);
 
@@ -177,6 +180,19 @@ export const App: React.FC = () => {
     setNeedsLogin(true);
   };
 
+  if (authChecking) {
+    return (
+      <div className="login-screen">
+        <div className="login-card" style={{ alignItems: 'center', textAlign: 'center', padding: '28px 24px' }}>
+          <div className="brand-icon">
+            <Sparkles size={20} />
+          </div>
+          <div className="small muted">認証状態を確認しています…</div>
+        </div>
+      </div>
+    );
+  }
+
   if (needsLogin) {
     return <LoginScreen onAuthenticated={refreshAll} />;
   }
@@ -190,7 +206,7 @@ export const App: React.FC = () => {
           </div>
           <div>
             <div className="brand-name">RelayDesk</div>
-            <div className="brand-sub">{mode === 'live' ? 'Live Server 接続中' : 'PWA インタラクティブデモ'}</div>
+            <div className="brand-sub">{mode === 'demo' ? 'デモモード' : 'Cloudflare 本番接続中'}</div>
           </div>
         </div>
 
@@ -297,7 +313,7 @@ export const App: React.FC = () => {
             user={user}
             connectors={connectors}
             rules={rules}
-            mode={mode}
+            mode={mode || 'live'}
             vapidPublicKey={vapidPublicKey}
             liveProviders={liveProviders}
             onUpdateConnector={async (id, patch) => {

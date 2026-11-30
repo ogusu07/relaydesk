@@ -62,6 +62,14 @@ export const LoginScreen: React.FC<Props> = ({ onAuthenticated }) => {
         <button type="submit" className="btn btn-primary" disabled={loading}>
           <Lock size={15} /> {loading ? '認証中…' : 'ログインして受信箱を開く'}
         </button>
+
+        <div className="info-banner tiny" style={{ lineHeight: 1.6 }}>
+          <strong>トークンの確認・取得方法:</strong>
+          <br />
+          ・すでにログイン済みの端末の「連携設定」から<strong>スマホ用ワンタップリンク</strong>をコピーして開くと入力不要でログインできます。
+          <br />
+          ・初回や再発行時は、管理者の <code>server/.env</code>（<code>DEMO_API_TOKEN</code>）または Cloudflare Workers の Secrets（<code>wrangler secret put DEMO_API_TOKEN</code>）で設定した値を使用してください。
+        </div>
       </form>
     </div>
   );
