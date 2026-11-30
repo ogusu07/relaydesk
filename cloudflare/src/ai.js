@@ -104,7 +104,8 @@ function getRouting(env) {
     triage: [
       { provider: 'openai', model: env.OPENAI_MODEL_TRIAGE || 'gpt-4o-mini', estCostUsd: 0.0015 },
       { provider: 'gemini', model: env.GEMINI_MODEL_TRIAGE || 'gemini-2.5-flash', estCostUsd: 0.001 },
-      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct', estCostUsd: 0.0 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct-fast', estCostUsd: 0.0 },
+      { provider: 'cloudflare', model: '@cf/google/gemma-3-12b-it', estCostUsd: 0.0 },
     ],
     organize: [
       { provider: 'gemini', model: env.GEMINI_MODEL_ORGANIZE || 'gemini-2.5-pro', estCostUsd: 0.006 },
@@ -115,7 +116,7 @@ function getRouting(env) {
     verify: [
       { provider: 'openai', model: env.OPENAI_MODEL_VERIFY || 'gpt-4o-mini', estCostUsd: 0.002 },
       { provider: 'gemini', model: env.GEMINI_MODEL_VERIFY || 'gemini-2.5-flash', estCostUsd: 0.0015 },
-      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct', estCostUsd: 0.0 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct-fast', estCostUsd: 0.0 },
     ],
   };
 }
