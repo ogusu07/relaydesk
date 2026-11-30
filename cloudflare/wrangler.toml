@@ -1,0 +1,27 @@
+name = "relaydesk"
+main = "src/worker.js"
+compatibility_date = "2025-11-01"
+
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "relaydesk-db"
+database_id = "edce64ee-98af-4c37-a916-7832563c49e2"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+REQUIRE_AUTH = "true"
+AI_MAX_CALLS_PER_JOB = "4"
+OPENAI_MODEL_TRIAGE = "gpt-4o-mini"
+OPENAI_MODEL_ORGANIZE = "gpt-4o"
+OPENAI_MODEL_VERIFY = "gpt-4o-mini"
+GEMINI_MODEL_TRIAGE = "gemini-2.5-flash"
+GEMINI_MODEL_ORGANIZE = "gemini-2.5-pro"
+GEMINI_MODEL_VERIFY = "gemini-2.5-flash"
+CLAUDE_MODEL_ORGANIZE = "claude-sonnet-4-20250514"
