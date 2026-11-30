@@ -22,6 +22,14 @@ function json(data, status = 200) {
   });
 }
 
+function safeJsonParse(str, fallback) {
+  try {
+    return str ? JSON.parse(str) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 async function sha256Hex(str) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -495,7 +503,7 @@ export default {
       const { results } = await env.DB.prepare('SELECT * FROM connectors WHERE user_id = ? ORDER BY created_at ASC')
         .bind(OWNER_ID)
         .all();
-      return json({ connectors: results.map((c) => ({ ...c, allowed_ai_providers: JSON.parse(c.allowed_ai_providers || '[]') })) });
+      return json({ connectors: results.map((c) => ({ ...c, allowed_ai_providers: safeJsonParse(c.allowed_ai_providers, ['openai', 'gemini']) })) });
     }
 
     const connPatchMatch = url.pathname.match(/^\/api\/connectors\/([^/]+)$/);
