@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS connectors (
   allowed_ai_providers TEXT NOT NULL DEFAULT '["openai","gemini","cloudflare"]',
   enabled INTEGER NOT NULL DEFAULT 1,
   sync_in_progress_until INTEGER NOT NULL DEFAULT 0,
+  sync_page_token TEXT,
+  sync_candidate_cursor TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -183,6 +185,7 @@ CREATE TABLE IF NOT EXISTS notification_schedules (
   scheduled_at TEXT NOT NULL,
   sent_at TEXT,
   status TEXT NOT NULL DEFAULT 'pending',
+  retry_count INTEGER NOT NULL DEFAULT 0,
   error_code TEXT
 );
 

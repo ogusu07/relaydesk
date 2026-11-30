@@ -58,6 +58,7 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
 
   // プロジェクト詳細データ
   const [projMessages, setProjMessages] = useState<MessageItem[]>([]);
+  const [projMsgTotal, setProjMsgTotal] = useState(0);
   const [projTasks, setProjTasks] = useState<TaskItem[]>([]);
   const [projRuns, setProjRuns] = useState<AiJob[]>([]);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -98,11 +99,12 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
         return;
       }
       const [mRes, tRes, rRes] = await Promise.all([
-        client.getMessages({ tab: 'all', projectId: projId }),
+        client.getMessages({ tab: 'all', projectId: projId, limit: 50, offset: 0 }),
         client.getTasks({ project_id: projId }),
         client.getProjectAgentRuns(projId),
       ]);
       setProjMessages(mRes.messages);
+      setProjMsgTotal(mRes.total_count ?? mRes.messages.length);
       setProjTasks(tRes.tasks);
       setProjRuns(rRes.runs);
     } finally {
@@ -374,6 +376,28 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
                       <div className="card-excerpt">{m.body}</div>
                     </button>
                   ))
+                )}
+                {selectedProject && projMsgTotal > projMessages.length && (
+                  <div style={{ textAlign: 'center', paddingTop: 6 }}>
+                    <span className="tiny muted" style={{ marginRight: 8 }}>
+                      全 {projMsgTotal} 件中 {projMessages.length} 件を表示
+                    </span>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        const res = await client.getMessages({
+                          tab: 'all',
+                          projectId: selectedProject.id,
+                          limit: 50,
+                          offset: projMessages.length,
+                        });
+                        setProjMessages((prev) => [...prev, ...res.messages]);
+                        setProjMsgTotal(res.total_count ?? projMessages.length + res.messages.length);
+                      }}
+                    >
+                      さらに読み込む
+                    </button>
+                  </div>
                 )}
               </div>
             )}

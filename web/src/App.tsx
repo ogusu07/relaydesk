@@ -28,6 +28,8 @@ export const App: React.FC = () => {
   const [liveProviders, setLiveProviders] = useState<Record<string, boolean>>({});
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [messages, setMessages] = useState<MessageItem[]>([]);
+  const [totalMessageCount, setTotalMessageCount] = useState(0);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [rules, setRules] = useState<ImportanceRule[]>([]);
   const [threads, setThreads] = useState<ConsultThread[]>([]);
@@ -51,7 +53,7 @@ export const App: React.FC = () => {
       const [meRes, connRes, msgRes, projRes, ruleRes, threadRes] = await Promise.all([
         client.getMe(),
         client.getConnectors(),
-        client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined }),
+        client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined, limit: 50, offset: 0 }),
         client.getProjects(false),
         client.getRules(),
         client.getThreads(),
@@ -62,6 +64,7 @@ export const App: React.FC = () => {
       setLiveProviders(meRes.liveProviders || {});
       setConnectors(connRes.connectors);
       setMessages(msgRes.messages);
+      setTotalMessageCount(msgRes.total_count ?? msgRes.messages.length);
       setProjects(projRes.projects);
       setRules(ruleRes.rules);
       setThreads(threadRes.threads);
@@ -106,6 +109,26 @@ export const App: React.FC = () => {
       handleSelectMessage(messages[0]);
     }
   }, [messages.length]);
+
+  const handleLoadMoreMessages = async () => {
+    setLoadingMore(true);
+    try {
+      const res = await client.getMessages({
+        tab,
+        connectorId: connectorFilter || undefined,
+        q: searchQuery || undefined,
+        limit: 50,
+        offset: messages.length,
+      });
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        return [...prev, ...res.messages.filter((m) => !seen.has(m.id))];
+      });
+      setTotalMessageCount(res.total_count ?? messages.length + res.messages.length);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const handleSelectMessage = async (m: MessageItem | null) => {
     if (!m) {
@@ -255,6 +278,9 @@ export const App: React.FC = () => {
         {nav === 'inbox' && (
           <InboxView
             messages={messages}
+            totalCount={totalMessageCount}
+            loadingMore={loadingMore}
+            onLoadMore={handleLoadMoreMessages}
             connectors={connectors}
             projects={projects}
             tab={tab}

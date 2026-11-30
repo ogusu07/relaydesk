@@ -5,6 +5,9 @@ import { formatLocalTime, MessageDetail } from './MessageDetail';
 
 interface Props {
   messages: MessageItem[];
+  totalCount?: number;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   connectors: Connector[];
   projects: Project[];
   tab: InboxTab;
@@ -61,6 +64,9 @@ const PROVIDER_SHORT: Record<string, string> = {
 
 export const InboxView: React.FC<Props> = ({
   messages,
+  totalCount,
+  loadingMore,
+  onLoadMore,
   connectors,
   projects,
   tab,
@@ -176,6 +182,9 @@ export const InboxView: React.FC<Props> = ({
                       {m.capture_scope === 'notification_preview' && (
                         <span className="badge badge-preview">通知プレビュー</span>
                       )}
+                      {m.capture_scope === 'truncated_body' && (
+                        <span className="badge badge-warn">先頭4000文字のみ</span>
+                      )}
                     </div>
                     <span className="muted tiny">{formatLocalTime(m.occurred_at)}</span>
                   </div>
@@ -202,6 +211,16 @@ export const InboxView: React.FC<Props> = ({
                 </button>
               );
             })
+          )}
+          {totalCount !== undefined && totalCount > messages.length && onLoadMore && (
+            <div style={{ padding: '8px 0', textAlign: 'center' }}>
+              <div className="tiny muted" style={{ marginBottom: 6 }}>
+                全 {totalCount} 件中 {messages.length} 件を表示
+              </div>
+              <button className="btn btn-secondary btn-sm" onClick={onLoadMore} disabled={loadingMore}>
+                {loadingMore ? '読み込み中…' : 'さらに読み込む'}
+              </button>
+            </div>
           )}
         </div>
       </div>

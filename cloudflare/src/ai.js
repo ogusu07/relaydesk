@@ -198,7 +198,19 @@ function normalizeRoleOutput(role, obj) {
   };
 }
 
+function estimateConservativeCostUsd(candidate, promptLength) {
+  if (!candidate.estCostUsd || candidate.estCostUsd <= 0) return 0;
+  // 入力トークン上限見積(最大4000 tok) + 出力トークン上限(max_tokens=900) から保守的な予約上限を算出
+  const estInTok = Math.min(4000, Math.max(400, Math.ceil(promptLength / 2)));
+  const maxOutTok = 900;
+  const inRate = candidate.provider === 'claude' ? 0.000003 : candidate.provider === 'gemini' ? 0.00000035 : 0.0000005;
+  const outRate = candidate.provider === 'claude' ? 0.000015 : candidate.provider === 'gemini' ? 0.00000105 : 0.0000015;
+  const conservative = Number((estInTok * inRate + maxOutTok * outRate).toFixed(6));
+  return Math.max(candidate.estCostUsd, conservative);
+}
+
 async function callProvider(env, { provider, model, role, prompt }) {
+  const safePrompt = prompt.length > 6000 ? `${prompt.slice(0, 6000)}\n...(truncated)` : prompt;
   if (provider === 'openai') {
     if (!env.OPENAI_API_KEY) throw new Error('missing_api_key_openai');
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -207,9 +219,10 @@ async function callProvider(env, { provider, model, role, prompt }) {
       body: JSON.stringify({
         model,
         temperature: 0.1,
+        max_tokens: 900,
         messages: [
           { role: 'system', content: SAFETY_SYSTEM_PREFIX },
-          { role: 'user', content: prompt },
+          { role: 'user', content: safePrompt },
         ],
         response_format: { type: 'json_schema', json_schema: { name: `rd_${role}`, strict: true, schema: SCHEMAS[role] } },
       }),
@@ -342,12 +355,6 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
     )
       .bind(status, reason, totalCalls, totalCost, anyLive ? totalCost : 0, anyLive ? 'actual' : 'estimated', JSON.stringify(summary), now, jobId)
       .run();
-    if (totalCost > 0) {
-      const ym = now.slice(0, 7);
-      await env.DB.prepare('UPDATE users SET monthly_spend_usd = monthly_spend_usd + ?, monthly_spend_month = ? WHERE id = ?')
-        .bind(totalCost, ym, user.id)
-        .run();
-    }
     return getJobWithSteps(env, jobId);
   };
 
@@ -364,11 +371,9 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
 
   // R03/R05: 月替わり予算リセット
   const currentYm = new Date().toISOString().slice(0, 7);
-  let monthlySpend = Number(user.monthly_spend_usd || 0);
   if (user.monthly_spend_month && user.monthly_spend_month !== currentYm) {
-    monthlySpend = 0;
-    await env.DB.prepare('UPDATE users SET monthly_spend_usd = 0, monthly_spend_month = ? WHERE id = ?')
-      .bind(currentYm, user.id)
+    await env.DB.prepare('UPDATE users SET monthly_spend_usd = 0, monthly_spend_month = ? WHERE id = ? AND monthly_spend_month != ?')
+      .bind(currentYm, user.id, currentYm)
       .run();
   }
   const jobBudget = Number(user.job_budget_usd ?? 0.05);
@@ -389,25 +394,44 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
       if (totalCalls >= maxCalls) {
         return { ok: false, blocked: false, reason: `1ジョブ上限(${maxCalls}回)に到達しました` };
       }
-      // R03/R05: 呼び出し前の厳格な予算ガード（1ジョブ上限・月間上限）
-      if (c.estCostUsd > 0) {
-        if (jobBudget <= 0 || totalCost + c.estCostUsd > jobBudget) {
-          budgetBlockedReason = `1ジョブあたりのAI利用上限($${jobBudget.toFixed(4)})に到達するため保留しました`;
-          continue;
-        }
-        if (monthlyBudget <= 0 || monthlySpend + totalCost + c.estCostUsd > monthlyBudget) {
-          budgetBlockedReason = `月間AI利用上限($${monthlyBudget.toFixed(2)})に到達するため保留しました`;
-          continue;
-        }
-      }
       if (excludeModel && role === 'verify' && c.model === excludeModel) {
         return { ok: false, blocked: false, reason: '確認工程に整理担当と別モデルを割り当てられないため一部のみ完了しました' };
       }
+
+      // A06/A07: 保守的上限額による1ジョブチェック＋D1原子的月額予約
+      const reservedUsd = estimateConservativeCostUsd(c, prompt.length);
+      if (reservedUsd > 0) {
+        if (jobBudget <= 0 || totalCost + reservedUsd > jobBudget) {
+          budgetBlockedReason = `1ジョブあたりのAI利用上限($${jobBudget.toFixed(4)})に到達するため保留しました`;
+          continue;
+        }
+        const reserveRes = await env.DB.prepare(
+          `UPDATE users
+           SET monthly_spend_usd = monthly_spend_usd + ?, monthly_spend_month = ?
+           WHERE id = ? AND monthly_budget_usd > 0 AND (monthly_spend_usd + ?) <= monthly_budget_usd + 1e-9`
+        )
+          .bind(reservedUsd, currentYm, user.id, reservedUsd)
+          .run();
+        if (Number(reserveRes?.meta?.changes || 0) === 0) {
+          budgetBlockedReason = `月間AI利用上限($${monthlyBudget.toFixed(4)})に到達するため保留しました`;
+          continue;
+        }
+      }
+
       totalCalls += 1;
       const stepId = `step-${crypto.randomUUID().slice(0, 10)}`;
       const now = new Date().toISOString();
       try {
         const res = await callProvider(env, { provider: c.provider, model: c.model, role, prompt, ctx: stepCtx });
+        // 予約額と実算定額の差分を精算（余剰予約分を返還）
+        if (reservedUsd > 0) {
+          const diff = Number((res.costUsd - reservedUsd).toFixed(6));
+          if (diff !== 0) {
+            await env.DB.prepare('UPDATE users SET monthly_spend_usd = MAX(0, monthly_spend_usd + ?) WHERE id = ?')
+              .bind(diff, user.id)
+              .run();
+          }
+        }
         totalCost += res.costUsd;
         if (res.isLiveApi) anyLive = true;
         await env.DB.prepare(
@@ -418,6 +442,12 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
           .run();
         return { ok: true, provider: c.provider, model: c.model, output: res.output };
       } catch (e) {
+        // 呼び出し失敗時は予約額を全額返還
+        if (reservedUsd > 0) {
+          await env.DB.prepare('UPDATE users SET monthly_spend_usd = MAX(0, monthly_spend_usd - ?) WHERE id = ?')
+            .bind(reservedUsd, user.id)
+            .run();
+        }
         lastErr = e.message || 'provider_error';
         await env.DB.prepare(
           `INSERT INTO ai_step_results (id, job_id, role, provider, model, attempt_no, status, input_ref, output_json, input_tokens, output_tokens, cost_usd, is_live_api, error_code, created_at)

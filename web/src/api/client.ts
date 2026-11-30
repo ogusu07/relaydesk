@@ -169,13 +169,25 @@ export const client = {
     return apiFetch<{ user: UserProfile }>('/api/me', { method: 'PATCH', body: JSON.stringify(patch) });
   },
 
-  async getMessages(params: { tab?: string; connectorId?: string; projectId?: string; q?: string }): Promise<{ messages: MessageItem[] }> {
-    if ((await detectMode()) === 'demo') return demoStore.getMessages(params);
+  async getMessages(params: {
+    tab?: string;
+    connectorId?: string;
+    projectId?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ messages: MessageItem[]; total_count?: number; limit?: number; offset?: number }> {
+    if ((await detectMode()) === 'demo') {
+      const res = demoStore.getMessages(params);
+      return { messages: res.messages, total_count: res.messages.length };
+    }
     const sp = new URLSearchParams();
     if (params.tab) sp.set('tab', params.tab);
     if (params.connectorId) sp.set('connectorId', params.connectorId);
     if (params.projectId) sp.set('projectId', params.projectId);
     if (params.q) sp.set('q', params.q);
+    if (params.limit !== undefined) sp.set('limit', String(params.limit));
+    if (params.offset !== undefined) sp.set('offset', String(params.offset));
     return apiFetch(`/api/messages?${sp.toString()}`);
   },
 

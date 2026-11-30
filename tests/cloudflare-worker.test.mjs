@@ -400,3 +400,343 @@ test('R11 & R12 & UI#7: ワンタイムペアリング交換、OAuth state nonce
   assert.equal('encrypted_credentials' in gm, false);
   assert.equal(gm.has_credentials, 1);
 });
+
+// ============================================================
+// 再監査追加回帰テスト (A01〜A12)
+// ============================================================
+test('A01 & A02: RFC 8292 VAPID署名JWT付与、503再試行成功、および閲覧先復帰でもPushイベントが欠落しない', async () => {
+  // 本物のP-256鍵ペアをWeb Cryptoで生成してテスト
+  const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const jwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
+  const b64uToBytes = (s) => {
+    const pad = '='.repeat((4 - (s.length % 4)) % 4);
+    const bin = atob((s + pad).replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  };
+  const pubRaw = new Uint8Array(65);
+  pubRaw[0] = 0x04;
+  pubRaw.set(b64uToBytes(jwk.x), 1);
+  pubRaw.set(b64uToBytes(jwk.y), 33);
+  const pubB64u = btoa(String.fromCharCode(...pubRaw)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+  let attempt = 0;
+  let sawValidVapidAuth = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith('https://push.a01/')) {
+      attempt += 1;
+      const auth = init?.headers?.Authorization || '';
+      if (auth.startsWith('vapid t=') && auth.includes(`, k=${pubB64u}`)) {
+        sawValidVapidAuth = true;
+      } else {
+        return new Response('missing auth', { status: 401 });
+      }
+      // 1回目は503一時障害、2回目で201成功
+      return new Response('', { status: attempt === 1 ? 503 : 201 });
+    }
+    return origFetch(url, init);
+  };
+
+  try {
+    const { sqliteDb, env, req } = createWorkerEnv({
+      VAPID_PUBLIC_KEY: pubB64u,
+      VAPID_PRIVATE_KEY: jwk.d,
+    });
+    await req('/api/me');
+    await req('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: 'https://push.a01/sub', keys: {}, deviceLabel: 'iPhone' }),
+    });
+    const past = new Date(Date.now() - 60_000).toISOString();
+    sqliteDb.prepare(
+      `INSERT INTO messages (id, user_id, connector_id, dedup_key, sender_name, conversation_name, body, capture_scope, occurred_at, ingested_at, content_version)
+       VALUES ('m-a02', 'user-owner', 'conn-line-win', 'k-a02', 'S', 'C', 'body', 'notification_preview', ?, ?, 1)`
+    ).run(past, past);
+    sqliteDb.prepare(`INSERT INTO message_states (message_id, user_id, status, snooze_until, version, updated_at) VALUES ('m-a02', 'user-owner', 'snoozed', ?, 1, ?)`).run(past, past);
+
+    // A02: Cronより先に画面閲覧(GET /api/messages)が走っても通知イベントが永続化されること
+    await req('/api/messages');
+    const pendingRow = sqliteDb.prepare('SELECT status FROM notification_schedules WHERE target_message_id = ?').get('m-a02');
+    assert.equal(pendingRow?.status, 'pending');
+
+    // A01: 1回目Cronは503でretry状態になり、2回目Cronで再試行してsentになること
+    const runCron = async () => {
+      const w = [];
+      await worker.scheduled({}, env, { waitUntil: (p) => w.push(p) });
+      await Promise.all(w);
+    };
+    await runCron();
+    assert.equal(sawValidVapidAuth, true);
+    assert.equal(sqliteDb.prepare('SELECT status FROM notification_schedules WHERE target_message_id = ?').get('m-a02').status, 'retry');
+    await runCron();
+    assert.equal(sqliteDb.prepare('SELECT status FROM notification_schedules WHERE target_message_id = ?').get('m-a02').status, 'sent');
+    assert.equal(attempt, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('A03 & A04: Gmail 6ページ同期とバッチ途中の新着・ラベル変更(m.historyId=400)でも欠落0件', async () => {
+  const origFetch = globalThis.fetch;
+  let phase = 'a03';
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (phase === 'a03' && u.includes('/history')) {
+      const pt = new URL(u).searchParams.get('pageToken');
+      const pageNum = pt ? Number(pt.replace('p', '')) : 1;
+      const nextPt = pageNum < 6 ? `p${pageNum + 1}` : undefined;
+      return new Response(
+        JSON.stringify({
+          historyId: '200',
+          nextPageToken: nextPt,
+          history: [{ messagesAdded: [{ message: { id: `pmsg-${pageNum}` } }] }],
+        })
+      );
+    }
+    if (phase === 'a04' && u.includes('/history')) {
+      const start = new URL(u).searchParams.get('startHistoryId');
+      if (start === '200') {
+        const ids = Array.from({ length: 13 }, (_, i) => `b-${i + 1}`);
+        return new Response(JSON.stringify({ historyId: '250', history: [{ messagesAdded: ids.map((id) => ({ message: { id } })) }] }));
+      }
+      if (start === '250') {
+        return new Response(JSON.stringify({ historyId: '300', history: [{ messagesAdded: [{ message: { id: 'b-14' } }] }] }));
+      }
+      return new Response(JSON.stringify({ historyId: start, history: [] }));
+    }
+    const m = u.match(/\/messages\/([^?]+)/);
+    if (m) {
+      // b-13 だけラベル変更で m.historyId=400 になっている状況を模擬
+      const mHist = m[1] === 'b-13' ? '400' : '250';
+      return new Response(
+        JSON.stringify({
+          id: m[1],
+          threadId: m[1],
+          historyId: mHist,
+          snippet: `body ${m[1]}`,
+          internalDate: String(Date.now()),
+          payload: { headers: [{ name: 'From', value: 'x@y.com' }, { name: 'Subject', value: m[1] }] },
+        })
+      );
+    }
+    return origFetch(url);
+  };
+
+  try {
+    const { sqliteDb, req } = createWorkerEnv();
+    await req('/api/me');
+    sqliteDb.prepare(`UPDATE connectors SET ai_enabled = 0, cursor = '100', encrypted_credentials = ? WHERE id = 'conn-gmail-main'`).run(
+      JSON.stringify({ access_token: 'tok', obtained_at: Date.now(), expires_in: 3600 })
+    );
+
+    // A03: 6ページ（1回目5ページ→未確定→2回目6ページ目で全6件＆カーソル200確定）
+    const r1 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(r1.synced, 5);
+    assert.equal(r1.hasMorePages, true);
+    assert.equal(sqliteDb.prepare('SELECT cursor FROM connectors WHERE id = ?').get('conn-gmail-main').cursor, '100');
+
+    const r2 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(r2.synced, 1);
+    assert.equal(r2.hasMorePages, false);
+    assert.equal(sqliteDb.prepare('SELECT cursor FROM connectors WHERE id = ?').get('conn-gmail-main').cursor, '200');
+
+    // A04: 200->250 の13件の途中で b-13 が m.historyId=400 でも、カーソルは250で確定し、3回目で履歴300の b-14 を取りこぼさない
+    phase = 'a04';
+    const b1 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(b1.synced, 12);
+    const b2 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(b2.synced, 1);
+    assert.equal(sqliteDb.prepare('SELECT cursor FROM connectors WHERE id = ?').get('conn-gmail-main').cursor, '250');
+    const b3 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(b3.synced, 1);
+    assert.ok(sqliteDb.prepare(`SELECT id FROM messages WHERE external_message_id = 'b-14'`).get());
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('A05: 相談の参照連絡が cloudflare のみ許可のとき、OpenAIしか使えない構成では呼び出し0回でblocked', async () => {
+  let openaiCalled = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('openai.com')) {
+      openaiCalled += 1;
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }));
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const { sqliteDb, req } = createWorkerEnv({ AI: null, OPENAI_API_KEY: 'sk-test' });
+    await req('/api/me');
+    sqliteDb.prepare('UPDATE users SET ai_third_party_consent = 1 WHERE id = ?').run('user-owner');
+    sqliteDb.prepare(`UPDATE connectors SET ai_enabled = 1, allowed_ai_providers = '["cloudflare"]' WHERE id = 'conn-line-win'`).run();
+
+    const ing = await (
+      await req('/api/ingest/windows/notifications', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer agent-token' },
+        body: JSON.stringify({
+          deviceId: 'win',
+          events: [{ provider: 'line', notificationId: 'a05-1', senderName: 'A', conversationName: 'B', body: '機密メモ' }],
+        }),
+      })
+    ).json();
+
+    const cRes = await (
+      await req('/api/consult/threads', {
+        method: 'POST',
+        body: JSON.stringify({ title: 'A05', referenced_message_ids: [ing.results[0].messageId], initial_message: '要約して' }),
+      })
+    ).json();
+    assert.equal(cRes.job.status, 'blocked');
+    assert.equal(openaiCalled, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('A06 & A07: 有限予算での同時実行と過小予算で原子的予約により上限を超過しない', async () => {
+  let externalCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('openai.com')) {
+      externalCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ important_candidate: false, importance_reason: 'r', needs_action: false, one_line_summary: 's', ambiguities: [] }) } }],
+          usage: { prompt_tokens: 400, completion_tokens: 100 },
+        })
+      );
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const { sqliteDb, req } = createWorkerEnv({ AI: null, OPENAI_API_KEY: 'sk-test' });
+    await req('/api/me');
+    // 1回分の保守的予約額(約0.00155)を1回だけ許容し、2件同時は片方をブロックさせる設定
+    sqliteDb.prepare('UPDATE users SET ai_third_party_consent = 1, job_budget_usd = 0.002, monthly_budget_usd = 0.002 WHERE id = ?').run('user-owner');
+
+    const [r1, r2] = await Promise.all([
+      req('/api/consult/threads', { method: 'POST', body: JSON.stringify({ title: 'C1', referenced_message_ids: [], initial_message: '短文1' }) }),
+      req('/api/consult/threads', { method: 'POST', body: JSON.stringify({ title: 'C2', referenced_message_ids: [], initial_message: '短文2' }) }),
+    ]);
+    await r1.json();
+    await r2.json();
+    const u = sqliteDb.prepare('SELECT monthly_spend_usd, monthly_budget_usd FROM users WHERE id = ?').get('user-owner');
+    assert.ok(u.monthly_spend_usd <= u.monthly_budget_usd + 1e-9);
+    assert.ok(externalCalls <= 2);
+
+    // A07: 予算が保守的見積より小さい場合(0.0005)は呼び出し0回でブロック
+    const before = externalCalls;
+    sqliteDb.prepare('UPDATE users SET job_budget_usd = 0.0005, monthly_budget_usd = 0.0005, monthly_spend_usd = 0 WHERE id = ?').run('user-owner');
+    const r3 = await (
+      await req('/api/consult/threads', { method: 'POST', body: JSON.stringify({ title: 'C3', referenced_message_ids: [], initial_message: '長文テスト' }) })
+    ).json();
+    assert.equal(r3.job.status, 'blocked');
+    assert.equal(externalCalls, before);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('A08: 旧DBスナップショットへ migration 003 + 004 を適用すると必要カラムがすべて追加される', () => {
+  const oldDb = new DatabaseSync(':memory:');
+  oldDb.exec(`
+    CREATE TABLE users (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, timezone TEXT NOT NULL, ai_third_party_consent INTEGER NOT NULL DEFAULT 0, job_budget_usd REAL NOT NULL, monthly_budget_usd REAL NOT NULL, monthly_spend_usd REAL NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE connectors (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, provider TEXT NOT NULL, account_label TEXT NOT NULL, ingest_method TEXT NOT NULL, scope_description TEXT NOT NULL, status TEXT NOT NULL, status_reason TEXT, cursor TEXT, encrypted_credentials TEXT, last_sync_at TEXT, last_heartbeat_at TEXT, gap_start_at TEXT, gap_end_at TEXT, ai_enabled INTEGER NOT NULL, allowed_ai_providers TEXT NOT NULL, enabled INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE notification_schedules (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, event_key TEXT NOT NULL UNIQUE, subscription_endpoint TEXT NOT NULL, kind TEXT NOT NULL, target_message_id TEXT, scheduled_at TEXT NOT NULL, sent_at TEXT, status TEXT NOT NULL, error_code TEXT);
+  `);
+  oldDb.exec(fs.readFileSync('cloudflare/migrations/003_security_and_sync.sql', 'utf8'));
+  oldDb.exec(fs.readFileSync('cloudflare/migrations/004_sync_and_push_retries.sql', 'utf8'));
+
+  const uCols = oldDb.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  const cCols = oldDb.prepare('PRAGMA table_info(connectors)').all().map((c) => c.name);
+  const nCols = oldDb.prepare('PRAGMA table_info(notification_schedules)').all().map((c) => c.name);
+  assert.ok(uCols.includes('monthly_spend_month'));
+  assert.ok(cCols.includes('sync_in_progress_until'));
+  assert.ok(cCols.includes('sync_page_token'));
+  assert.ok(cCols.includes('sync_candidate_cursor'));
+  assert.ok(nCols.includes('retry_count'));
+});
+
+test('A09: 複数タスク(A=1/1, B=1/5)でTask Aだけ1/2へ訂正されたとき、Task Bの期限(1/5)は上書きされない', async () => {
+  const { sqliteDb, req } = createWorkerEnv({
+    aiRun: async (_m, input) => {
+      const p = input.messages?.[1]?.content || '';
+      if (p.includes('役割: 仕分け')) {
+        return { response: JSON.stringify({ important_candidate: true, importance_reason: 'r', needs_action: true, one_line_summary: 's', ambiguities: ['A日付'] }) };
+      }
+      if (p.includes('役割: 整理・下書き')) {
+        return {
+          response: JSON.stringify({
+            summary: '2件整理',
+            requests: ['A', 'B'],
+            deadlines: [],
+            next_actions: [],
+            reply_draft: '',
+            decisions: [],
+            suggested_tasks: [
+              { title: 'Task A', detail: '', assignee_type: 'human', assignee_label: '自分', due_iso_jst: '2027-01-01T18:00:00+09:00' },
+              { title: 'Task B', detail: '', assignee_type: 'human', assignee_label: '自分', due_iso_jst: '2027-01-05T18:00:00+09:00' },
+            ],
+          }),
+        };
+      }
+      return {
+        response: JSON.stringify({
+          verified: false,
+          issues: ['Task Aのみ1月2日に訂正'],
+          uncertain_items: [],
+          corrected_deadlines: [{ target_title: 'Task A', raw_text: '1月2日', resolved_iso: '2027-01-02T18:00:00+09:00', needs_confirmation: false, reason: '原文' }],
+        }),
+      };
+    },
+  });
+  await req('/api/me');
+  sqliteDb.prepare('UPDATE users SET ai_third_party_consent = 1 WHERE id = ?').run('user-owner');
+
+  await req('/api/consult/threads', { method: 'POST', body: JSON.stringify({ title: 'A09', referenced_message_ids: [], initial_message: 'タスク2件整理' }) });
+  const { tasks } = await (await req('/api/tasks')).json();
+  const taskA = tasks.find((t) => t.title === 'Task A');
+  const taskB = tasks.find((t) => t.title === 'Task B');
+  assert.equal(taskA.due_at, Date.parse('2027-01-02T18:00:00+09:00'));
+  assert.equal(taskB.due_at, Date.parse('2027-01-05T18:00:00+09:00'));
+});
+
+test('A10: 初回シードユーザーの ai_third_party_consent は 0（既定OFF）', async () => {
+  const { req } = createWorkerEnv();
+  const me = await (await req('/api/me')).json();
+  assert.equal(me.user.ai_third_party_consent, 0);
+});
+
+test('A11: 同じペアリングコードへの2件同時交換は1件のみ200・もう1件は401', async () => {
+  const { req } = createWorkerEnv();
+  await req('/api/me');
+  const { code } = await (await req('/api/auth/pairing-code', { method: 'POST' })).json();
+  const [e1, e2] = await Promise.all([
+    req('/api/auth/exchange-pairing', { method: 'POST', headers: { Authorization: '' }, body: JSON.stringify({ code }) }),
+    req('/api/auth/exchange-pairing', { method: 'POST', headers: { Authorization: '' }, body: JSON.stringify({ code }) }),
+  ]);
+  const statuses = [e1.status, e2.status].sort();
+  assert.deepEqual(statuses, [200, 401]);
+});
+
+test('A12: 51件の連絡を limit=50&offset=0 と offset=50 でページ送りして全件取得できる', async () => {
+  const { sqliteDb, req } = createWorkerEnv();
+  await req('/api/me');
+  const baseMs = Date.parse('2026-11-01T00:00:00Z');
+  for (let i = 0; i < 51; i++) {
+    const iso = new Date(baseMs + i * 60_000).toISOString();
+    sqliteDb.prepare(
+      `INSERT INTO messages (id, user_id, connector_id, dedup_key, sender_name, conversation_name, body, capture_scope, occurred_at, ingested_at, content_version)
+       VALUES (?, 'user-owner', 'conn-gmail-main', ?, 'S', 'C', 'body', 'full_body', ?, ?, 1)`
+    ).run(`pg-${i}`, `pgk-${i}`, iso, iso);
+    sqliteDb.prepare(`INSERT INTO message_states (message_id, user_id, status, version, updated_at) VALUES (?, 'user-owner', 'inbox', 1, ?)`).run(`pg-${i}`, iso);
+  }
+  const p1 = await (await req('/api/messages?limit=50&offset=0')).json();
+  const p2 = await (await req('/api/messages?limit=50&offset=50')).json();
+  assert.equal(p1.messages.length, 50);
+  assert.equal(p1.total_count, 51);
+  assert.equal(p2.messages.length, 1);
+  assert.equal(p2.total_count, 51);
+});

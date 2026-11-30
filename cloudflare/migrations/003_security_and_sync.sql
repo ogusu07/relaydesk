@@ -18,3 +18,6 @@ CREATE TABLE IF NOT EXISTS gmail_sync_queue (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (connector_id, external_message_id)
 );
+
+ALTER TABLE users ADD COLUMN monthly_spend_month TEXT NOT NULL DEFAULT '';
+ALTER TABLE connectors ADD COLUMN sync_in_progress_until INTEGER NOT NULL DEFAULT 0;

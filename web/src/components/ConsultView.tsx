@@ -163,6 +163,12 @@ export const ConsultView: React.FC<Props> = ({
               </div>
             </div>
 
+            {sendError && (
+              <div className="warn-banner small" role="alert">
+                {sendError}
+              </div>
+            )}
+
             <div className="row-gap">
               <button type="submit" className="btn btn-primary" disabled={busy}>
                 <Send size={14} /> {busy ? '複数AIで処理中…' : '依頼を送信'}

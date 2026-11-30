@@ -113,6 +113,9 @@ export const MessageDetail: React.FC<Props> = ({
           {message.capture_scope === 'notification_preview' && (
             <span className="badge badge-preview">通知プレビュー</span>
           )}
+          {message.capture_scope === 'truncated_body' && (
+            <span className="badge badge-warn">先頭4000文字のみ</span>
+          )}
         </div>
 
         <h2 className="detail-title">{message.conversation_name}</h2>
@@ -231,7 +234,11 @@ export const MessageDetail: React.FC<Props> = ({
         <section className="card">
           <div className="card-header">
             <h4>
-              {message.capture_scope === 'notification_preview' ? '取得した通知プレビュー' : '原文'}
+              {message.capture_scope === 'notification_preview'
+                ? '取得した通知プレビュー'
+                : message.capture_scope === 'truncated_body'
+                  ? '原文（先頭4000文字のみ取得）'
+                  : '原文'}
             </h4>
             <span className="muted tiny">外部返信は元アプリから本人が送信します</span>
           </div>

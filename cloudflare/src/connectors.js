@@ -186,14 +186,15 @@ export async function buildGmailAuthUrl(env, origin, connectorId = 'conn-gmail-m
 
 export async function handleGmailOAuthCallback(env, origin, code, stateNonce) {
   if (!stateNonce) throw new Error('missing_oauth_state');
-  const row = await env.DB.prepare('SELECT * FROM oauth_states WHERE nonce = ? AND user_id = ?')
-    .bind(stateNonce, OWNER_ID)
+  // A11: 1クエリ原子的消費（同時コールバックでも1回限り）
+  const row = await env.DB.prepare(
+    'DELETE FROM oauth_states WHERE nonce = ? AND user_id = ? AND expires_at >= ? RETURNING *'
+  )
+    .bind(stateNonce, OWNER_ID, Date.now())
     .first();
-  if (!row || Number(row.expires_at) < Date.now()) {
+  if (!row) {
     throw new Error('invalid_or_expired_oauth_state');
   }
-  // 1回限りの使い捨てとして即削除
-  await env.DB.prepare('DELETE FROM oauth_states WHERE nonce = ?').bind(stateNonce).run();
   const connectorId = row.connector_id || 'conn-gmail-main';
 
   const redirectUri = env.GMAIL_REDIRECT_URI || `${origin}/api/connectors/gmail/oauth/callback`;
@@ -290,21 +291,25 @@ function extractPlainTextFromPayload(payload) {
 }
 
 export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAiForMessage }) {
-  const conn = await env.DB.prepare('SELECT * FROM connectors WHERE id = ?').bind(connectorId).first();
-  if (!conn || !conn.enabled || !conn.encrypted_credentials) {
-    return { synced: 0, skipped: 'not_connected' };
-  }
-
-  // UI#6: 同時同期抑止ロック（30秒）
   const nowMs = Date.now();
-  if (Number(conn.sync_in_progress_until || 0) > nowMs) {
-    return { synced: 0, skipped: 'sync_in_progress' };
-  }
-  await env.DB.prepare('UPDATE connectors SET sync_in_progress_until = ? WHERE id = ?')
-    .bind(nowMs + 30_000, connectorId)
+  // 原子的ロック取得（同時に開始した2処理が両方通過できないように条件付きUPDATE）
+  const lockRes = await env.DB.prepare(
+    `UPDATE connectors SET sync_in_progress_until = ?
+     WHERE id = ? AND enabled = 1 AND encrypted_credentials IS NOT NULL AND sync_in_progress_until <= ?`
+  )
+    .bind(nowMs + 30_000, connectorId, nowMs)
     .run();
 
+  if (Number(lockRes?.meta?.changes || 0) === 0) {
+    const check = await env.DB.prepare('SELECT enabled, encrypted_credentials, sync_in_progress_until FROM connectors WHERE id = ?')
+      .bind(connectorId)
+      .first();
+    if (!check || !check.enabled || !check.encrypted_credentials) return { synced: 0, skipped: 'not_connected' };
+    return { synced: 0, skipped: 'sync_in_progress' };
+  }
+
   try {
+    const conn = await env.DB.prepare('SELECT * FROM connectors WHERE id = ?').bind(connectorId).first();
     const accessToken = await getValidGmailAccessToken(env, conn);
     const now = new Date().toISOString();
     if (!accessToken) {
@@ -314,14 +319,16 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
       return { synced: 0, error: 'reconnect_required' };
     }
 
-    // R08: まず未処理キューに残件がなければ Gmail API から nextPageToken を辿って全件キューへ投入
+    // A03/A04: 未取得ページ(sync_page_token)が残っているか、キューが空かつ候補終点未設定のときのみページ取得を実行
     const existingPending = await env.DB.prepare('SELECT COUNT(*) as cnt FROM gmail_sync_queue WHERE connector_id = ?')
       .bind(connectorId)
       .first();
 
-    let candidateCursor = conn.cursor;
-    if (Number(existingPending?.cnt || 0) === 0) {
-      let pageToken = null;
+    let pageToken = conn.sync_page_token || null;
+    let candidateCursor = conn.sync_candidate_cursor || null;
+    const shouldFetchPages = Boolean(pageToken) || (Number(existingPending?.cnt || 0) === 0 && !candidateCursor);
+
+    if (shouldFetchPages) {
       let pages = 0;
       const collectedIds = new Set();
 
@@ -340,13 +347,18 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
           return { synced: 0, error: 'reconnect_required' };
         }
         if (res.status === 404 && conn.cursor) {
-          await env.DB.prepare('UPDATE connectors SET cursor = NULL, updated_at = ? WHERE id = ?').bind(now, connectorId).run();
+          await env.DB.prepare('UPDATE connectors SET cursor = NULL, sync_page_token = NULL, sync_candidate_cursor = NULL, updated_at = ? WHERE id = ?')
+            .bind(now, connectorId)
+            .run();
           return { synced: 0, resetCursor: true };
         }
         if (!res.ok) return { synced: 0, error: `gmail_http_${res.status}` };
 
         const data = await res.json();
-        if (data.historyId) candidateCursor = String(data.historyId);
+        // A04: 同期境界は history.list のトップレベル historyId のみ（初回ページで確定し、後続のmessages.getで上書きしない）
+        if (data.historyId && !candidateCursor) {
+          candidateCursor = String(data.historyId);
+        }
         const ids = conn.cursor
           ? (data.history || []).flatMap((h) => (h.messagesAdded || []).map((m) => m.message.id))
           : (data.messages || []).map((m) => m.id);
@@ -359,6 +371,11 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
           .bind(connectorId, mid, Date.now())
           .run();
       }
+
+      // 未取得の nextPageToken と候補終点を D1 へ永続化
+      await env.DB.prepare('UPDATE connectors SET sync_page_token = ?, sync_candidate_cursor = ?, updated_at = ? WHERE id = ?')
+        .bind(pageToken, candidateCursor, now, connectorId)
+        .run();
     }
 
     // 永続キューからバッチ処理（1回最大12件、失敗したIDはキューに残り次回再試行）
@@ -368,9 +385,9 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
       .bind(connectorId)
       .all();
 
-    let latestCursor = candidateCursor;
     let synced = 0;
     let hadFetchError = false;
+    let initialBaselineCursor = null;
 
     for (const row of batch) {
       const mid = row.external_message_id;
@@ -391,7 +408,10 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
         continue;
       }
       const m = await dRes.json();
-      if (m.historyId) latestCursor = String(m.historyId);
+      // 初回同期（cursor未設定）の場合のみベースライン候補として記録（差分同期ではm.historyIdで境界を上書きしない）
+      if (!conn.cursor && !candidateCursor && !initialBaselineCursor && m.historyId) {
+        initialBaselineCursor = String(m.historyId);
+      }
 
       const headers = m.payload?.headers || [];
       const getH = (name) => headers.find((h) => h.name.toLowerCase() === name)?.value || '';
@@ -399,7 +419,6 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
       const conversationName = getH('subject') || '(件名なし)';
       const plain = extractPlainTextFromPayload(m.payload).trim();
 
-      // UI#3: 原文の取得範囲を正確に記録（4000文字超過やHTMLのみsnippet代替を明示）
       let captureScope = 'full_body';
       let body = plain;
       if (!plain) {
@@ -440,20 +459,29 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
       }
     }
 
-    // R08: 未処理キューが完全に空かつエラーなしのときだけカーソルを確定する
+    // A03/A04: 全ページ取得済み(pageToken===null) かつ キュー残件0件 かつ エラー0件 のときだけカーソルを確定する
     const remaining = await env.DB.prepare('SELECT COUNT(*) as cnt FROM gmail_sync_queue WHERE connector_id = ?')
       .bind(connectorId)
       .first();
     const remCount = Number(remaining?.cnt || 0);
-    const cursorToSave = remCount === 0 && !hadFetchError ? latestCursor : conn.cursor;
+    const fullyCompleted = !pageToken && remCount === 0 && !hadFetchError;
+    const finalCursor = fullyCompleted ? (candidateCursor || initialBaselineCursor || conn.cursor) : conn.cursor;
 
     await env.DB.prepare(
-      `UPDATE connectors SET last_sync_at = ?, cursor = COALESCE(?, cursor), status = 'running', status_reason = '', updated_at = ? WHERE id = ?`
+      `UPDATE connectors
+       SET last_sync_at = ?,
+           cursor = COALESCE(?, cursor),
+           sync_page_token = ?,
+           sync_candidate_cursor = ?,
+           status = 'running',
+           status_reason = '',
+           updated_at = ?
+       WHERE id = ?`
     )
-      .bind(now, cursorToSave, now, connectorId)
+      .bind(now, finalCursor, fullyCompleted ? null : pageToken, fullyCompleted ? null : candidateCursor, now, connectorId)
       .run();
 
-    return { synced, remaining: remCount };
+    return { synced, remaining: remCount, hasMorePages: Boolean(pageToken) };
   } finally {
     await env.DB.prepare('UPDATE connectors SET sync_in_progress_until = 0 WHERE id = ?').bind(connectorId).run();
   }

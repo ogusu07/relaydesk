@@ -95,7 +95,7 @@ export interface MessageItem {
   sender_name: string;
   conversation_name: string;
   body: string;
-  capture_scope: 'full_body' | 'notification_preview';
+  capture_scope: 'full_body' | 'notification_preview' | 'truncated_body';
   source_link: string | null;
   source_link_hint: string;
   occurred_at: string;
