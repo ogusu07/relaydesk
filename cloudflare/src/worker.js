@@ -1,4 +1,11 @@
 import { executeAiPipeline, getJobWithSteps } from './ai.js';
+import {
+  buildGmailAuthUrl,
+  handleGmailOAuthCallback,
+  handleLineWebhook,
+  handleSlackWebhook,
+  syncGmailInWorker,
+} from './connectors.js';
 
 const OWNER_ID = 'user-owner';
 
@@ -61,9 +68,10 @@ async function ensureSeeded(env) {
     .run();
 
   const conns = [
+    ['conn-line-bot', 'line', 'LINE公式アカウント (Bot/転送窓口)', 'official_api', '招待したグループや本人転送のメッセージをWebhookで24時間全文取得（PC不要・無料）。', 1],
     ['conn-line-win', 'line', '個人LINE (Windows常駐)', 'windows_os_notification', 'PC版LINEのWindows通知プレビューを取得。本文表示ONのトークが対象。PC停止中の履歴回収は不可。', 1],
     ['conn-gmail-main', 'gmail', 'Gmail (メインアカウント)', 'gmail_api', 'Gmail読み取り専用OAuth（gmail.readonly）で差分同期。PC停止中もCloudflareから継続同期。', 1],
-    ['conn-slack-win', 'slack', 'Slack (Windows通知)', 'windows_os_notification', 'Windowsに届くSlackのOS通知プレビューを取り込み。', 0],
+    ['conn-slack-win', 'slack', 'Slack (Windows通知 / Events API)', 'windows_os_notification', 'Windows通知プレビュー、またはSlack Events API Webhookで取り込み。', 0],
     ['conn-discord-win', 'discord', 'Discord (Windows通知)', 'windows_os_notification', 'Windowsに届くDiscordのOS通知プレビューのみ取り込み。', 0],
   ];
 
@@ -192,6 +200,14 @@ async function runMaintenance(env) {
         .run();
     }
   }
+
+  // 3. 接続済みGmailの定期差分同期（PC停止中もCloudflareから継続）
+  const { results: gmailConns } = await env.DB.prepare(
+    `SELECT id FROM connectors WHERE provider = 'gmail' AND enabled = 1 AND encrypted_credentials IS NOT NULL`
+  ).all();
+  for (const gc of gmailConns) {
+    await syncGmailInWorker(env, gc.id, { evaluateRules, runAiForMessage });
+  }
 }
 
 function checkAuth(request, env, isAgent = false) {
@@ -220,6 +236,41 @@ export default {
     }
 
     await ensureSeeded(env);
+
+    // 公開Webhook・OAuthコールバック（それぞれの署名検証／認可コードで保護）
+    if (url.pathname === '/api/webhooks/line' && request.method === 'POST') {
+      const rawBody = await request.text();
+      const res = await handleLineWebhook(env, rawBody, request.headers.get('X-Line-Signature'), {
+        evaluateRules,
+        runAiForMessage,
+      });
+      return json(res.body, res.status);
+    }
+
+    if (url.pathname === '/api/webhooks/slack' && request.method === 'POST') {
+      const rawBody = await request.text();
+      const res = await handleSlackWebhook(env, rawBody, request.headers, {
+        evaluateRules,
+        runAiForMessage,
+      });
+      return json(res.body, res.status);
+    }
+
+    if (url.pathname === '/api/connectors/gmail/oauth/callback' && request.method === 'GET') {
+      try {
+        const code = url.searchParams.get('code');
+        const state = url.searchParams.get('state') || 'conn-gmail-main';
+        if (!code) return new Response('Missing code', { status: 400 });
+        await handleGmailOAuthCallback(env, url.origin, code, state);
+        await syncGmailInWorker(env, state, { evaluateRules, runAiForMessage });
+        return new Response(
+          '<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:32px"><h2>Gmail連携が完了しました</h2><p>このタブを閉じて RelayDesk へ戻ってください。</p></body>',
+          { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+        );
+      } catch (e) {
+        return new Response(`Gmail OAuth Error: ${e.message}`, { status: 400 });
+      }
+    }
 
     // Windows常駐アプリからのエンドポイント
     if (url.pathname.startsWith('/api/ingest/windows/')) {
@@ -476,6 +527,21 @@ export default {
       const r = await env.DB.prepare('DELETE FROM messages WHERE connector_id = ? AND user_id = ?').bind(id, OWNER_ID).run();
       await env.DB.prepare(`UPDATE connectors SET enabled = 0, ai_enabled = 0, status = 'stopped', status_reason = '連携解除済み' WHERE id = ?`).bind(id).run();
       return json({ deletedMessages: r.meta?.changes || 0 });
+    }
+
+    if (url.pathname === '/api/connectors/gmail/oauth/start' && request.method === 'GET') {
+      if (!env.GMAIL_CLIENT_ID) {
+        return json({ error: 'GMAIL_CLIENT_ID が未設定です（Cloudflare Secrets に設定してください）' }, 400);
+      }
+      const cid = url.searchParams.get('connectorId') || 'conn-gmail-main';
+      return json({ authUrl: buildGmailAuthUrl(env, url.origin, cid) });
+    }
+
+    const connSyncMatch = url.pathname.match(/^\/api\/connectors\/([^/]+)\/sync$/);
+    if (connSyncMatch && request.method === 'POST') {
+      const id = decodeURIComponent(connSyncMatch[1]);
+      const result = await syncGmailInWorker(env, id, { evaluateRules, runAiForMessage });
+      return json(result);
     }
 
     // /api/rules

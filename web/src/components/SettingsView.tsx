@@ -276,9 +276,29 @@ export const SettingsView: React.FC<Props> = ({
                 <div className="tiny muted row-between">
                   <span>最終取得: {formatLocalTime(c.last_sync_at)}</span>
                   <span>
-                    経路: {c.ingest_method === 'gmail_api' ? 'Gmail OAuth API' : 'Windows OS通知リスナー'}
+                    経路:{' '}
+                    {c.ingest_method === 'gmail_api'
+                      ? 'Gmail OAuth API'
+                      : c.ingest_method === 'official_api'
+                        ? 'LINE公式 Webhook API'
+                        : 'Windows OS通知リスナー'}
                   </span>
                 </div>
+
+                {c.id === 'conn-line-bot' && (
+                  <div className="info-banner tiny row-between">
+                    <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      Webhook: {(serverUrl || window.location.origin)}/api/webhooks/line
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => navigator.clipboard.writeText(`${serverUrl || window.location.origin}/api/webhooks/line`)}
+                    >
+                      コピー
+                    </button>
+                  </div>
+                )}
 
                 <div className="connector-controls">
                   <label className="toggle-label small">
@@ -308,9 +328,27 @@ export const SettingsView: React.FC<Props> = ({
                 <div className="row-between" style={{ marginTop: 8 }}>
                   <div className="row-gap">
                     {c.provider === 'gmail' && (
-                      <button className="btn btn-outline btn-sm" onClick={() => handleGmailOAuth(c.id)}>
-                        <ExternalLink size={12} /> Google認可
-                      </button>
+                      <>
+                        <button className="btn btn-outline btn-sm" onClick={() => handleGmailOAuth(c.id)}>
+                          <ExternalLink size={12} /> Google認可
+                        </button>
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={async () => {
+                            const r = await client.syncConnector(c.id);
+                            window.alert(
+                              r.error
+                                ? `同期エラー: ${r.error}`
+                                : r.skipped
+                                  ? 'まだGoogle認可が完了していません。「Google認可」から接続してください。'
+                                  : `同期完了: 新着 ${r.synced || 0} 件`
+                            );
+                            await onServerConfigChanged();
+                          }}
+                        >
+                          <RefreshCw size={12} /> 今すぐ同期
+                        </button>
+                      </>
                     )}
                     {c.status === 'reconnect_required' ? (
                       <button

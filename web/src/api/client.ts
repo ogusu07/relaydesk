@@ -193,6 +193,11 @@ export const client = {
     return apiFetch(`/api/connectors/gmail/oauth/start?connectorId=${encodeURIComponent(connectorId)}`);
   },
 
+  async syncConnector(connectorId: string): Promise<{ synced?: number; error?: string; skipped?: string }> {
+    if ((await detectMode()) === 'demo') return { synced: 0 };
+    return apiFetch(`/api/connectors/${encodeURIComponent(connectorId)}/sync`, { method: 'POST' });
+  },
+
   async registerPushSubscription(sub: PushSubscription, deviceLabel: string) {
     if ((await detectMode()) === 'demo') return { ok: true };
     const json = sub.toJSON();
