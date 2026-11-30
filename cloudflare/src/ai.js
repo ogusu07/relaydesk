@@ -104,18 +104,70 @@ function getRouting(env) {
     triage: [
       { provider: 'openai', model: env.OPENAI_MODEL_TRIAGE || 'gpt-4o-mini', estCostUsd: 0.0015 },
       { provider: 'gemini', model: env.GEMINI_MODEL_TRIAGE || 'gemini-2.5-flash', estCostUsd: 0.001 },
-      { provider: 'claude', model: 'claude-haiku-4-20250514', estCostUsd: 0.0015 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct', estCostUsd: 0.0 },
     ],
     organize: [
       { provider: 'gemini', model: env.GEMINI_MODEL_ORGANIZE || 'gemini-2.5-pro', estCostUsd: 0.006 },
       { provider: 'openai', model: env.OPENAI_MODEL_ORGANIZE || 'gpt-4o', estCostUsd: 0.008 },
       { provider: 'claude', model: env.CLAUDE_MODEL_ORGANIZE || 'claude-sonnet-4-20250514', estCostUsd: 0.009 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', estCostUsd: 0.0 },
     ],
     verify: [
       { provider: 'openai', model: env.OPENAI_MODEL_VERIFY || 'gpt-4o-mini', estCostUsd: 0.002 },
       { provider: 'gemini', model: env.GEMINI_MODEL_VERIFY || 'gemini-2.5-flash', estCostUsd: 0.0015 },
-      { provider: 'claude', model: env.CLAUDE_MODEL_ORGANIZE || 'claude-sonnet-4-20250514', estCostUsd: 0.007 },
+      { provider: 'cloudflare', model: '@cf/meta/llama-3.1-8b-instruct', estCostUsd: 0.0 },
     ],
+  };
+}
+
+function extractJsonObject(text) {
+  if (!text) throw new Error('empty_ai_response');
+  if (typeof text === 'object') return text;
+  const cleaned = String(text).replace(/```json\s*/gi, '').replace(/```/g, '').trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1) throw new Error('no_json_object_found');
+  return JSON.parse(cleaned.slice(start, end + 1));
+}
+
+function normalizeRoleOutput(role, obj) {
+  if (role === 'triage') {
+    return {
+      important_candidate: Boolean(obj.important_candidate),
+      importance_reason: String(obj.importance_reason || 'AI仕分け完了'),
+      needs_action: obj.needs_action !== undefined ? Boolean(obj.needs_action) : true,
+      one_line_summary: String(obj.one_line_summary || ''),
+      ambiguities: Array.isArray(obj.ambiguities) ? obj.ambiguities.map(String) : [],
+    };
+  }
+  if (role === 'organize') {
+    return {
+      summary: String(obj.summary || ''),
+      requests: Array.isArray(obj.requests) ? obj.requests.map(String) : [],
+      deadlines: Array.isArray(obj.deadlines)
+        ? obj.deadlines.map((d) => ({
+            raw_text: String(d?.raw_text || ''),
+            resolved_iso: d?.resolved_iso ? String(d.resolved_iso) : null,
+            needs_confirmation: d?.needs_confirmation !== undefined ? Boolean(d.needs_confirmation) : !d?.resolved_iso,
+            reason: String(d?.reason || ''),
+          }))
+        : [],
+      next_actions: Array.isArray(obj.next_actions) ? obj.next_actions.map(String) : [],
+      reply_draft: String(obj.reply_draft || ''),
+      decisions: Array.isArray(obj.decisions) ? obj.decisions.map(String) : [],
+    };
+  }
+  return {
+    verified: obj.verified !== undefined ? Boolean(obj.verified) : true,
+    issues: Array.isArray(obj.issues) ? obj.issues.map(String) : [],
+    uncertain_items: Array.isArray(obj.uncertain_items)
+      ? obj.uncertain_items.map((u) => ({
+          field: String(u?.field || '確認事項'),
+          note: String(u?.note || ''),
+          evidence: String(u?.evidence || ''),
+        }))
+      : [],
+    corrected_deadlines: Array.isArray(obj.corrected_deadlines) ? obj.corrected_deadlines : [],
   };
 }
 
@@ -205,7 +257,41 @@ async function callProvider(env, { provider, model, role, prompt }) {
     };
   }
 
+  if (provider === 'cloudflare') {
+    if (!env.AI) throw new Error('missing_binding_cloudflare_ai');
+    const schemaHint = JSON.stringify(SCHEMAS[role]);
+    const res = await env.AI.run(model, {
+      messages: [
+        {
+          role: 'system',
+          content: `${SAFETY_SYSTEM_PREFIX}\n必ず日本語で回答し、次のJSON Schemaに一致するJSONオブジェクトのみを出力すること（前置きや説明文は禁止）:\n${schemaHint}`,
+        },
+        { role: 'user', content: prompt },
+      ],
+      max_tokens: 900,
+      temperature: 0.1,
+    });
+    const raw = res?.response ?? res;
+    const parsed = normalizeRoleOutput(role, extractJsonObject(raw));
+    const u = res?.usage || {};
+    return {
+      output: parsed,
+      inputTokens: u.prompt_tokens || 0,
+      outputTokens: u.completion_tokens || 0,
+      costUsd: 0,
+      isLiveApi: true,
+    };
+  }
+
   throw new Error(`unsupported_provider_${provider}`);
+}
+
+function isProviderConfigured(env, provider) {
+  if (provider === 'openai') return Boolean(env.OPENAI_API_KEY);
+  if (provider === 'gemini') return Boolean(env.GEMINI_API_KEY);
+  if (provider === 'claude') return Boolean(env.ANTHROPIC_API_KEY);
+  if (provider === 'cloudflare') return Boolean(env.AI);
+  return false;
 }
 
 export async function executeAiPipeline(env, { jobId, user, allowedProviders, ctx, inputRef, forceOrganize }) {
@@ -216,18 +302,18 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
   let anyLive = false;
   const summary = { triage: null, organize: null, verify: null, partialReason: '' };
 
-  const runStep = async (role, prompt, stepCtx, excludeProvider = null) => {
-    const cands = routing[role].filter((c) => allowedProviders.includes(c.provider));
-    const ordered = excludeProvider
-      ? [...cands.filter((c) => c.provider !== excludeProvider), ...cands.filter((c) => c.provider === excludeProvider)]
+  const runStep = async (role, prompt, stepCtx, excludeModel = null) => {
+    const cands = routing[role].filter((c) => allowedProviders.includes(c.provider) && isProviderConfigured(env, c.provider));
+    const ordered = excludeModel
+      ? [...cands.filter((c) => c.model !== excludeModel), ...cands.filter((c) => c.model === excludeModel)]
       : cands;
     if (ordered.length === 0) return { ok: false, reason: `許可されたAI事業者がないため「${role}」は未処理です` };
 
     let lastErr = 'provider_error';
     for (const c of ordered) {
       if (totalCalls >= maxCalls) return { ok: false, reason: `1ジョブ上限(${maxCalls}回)に到達しました` };
-      if (excludeProvider && role === 'verify' && c.provider === excludeProvider) {
-        return { ok: false, reason: '確認工程に別事業者のモデルを割り当てられないため一部のみ完了しました' };
+      if (excludeModel && role === 'verify' && c.model === excludeModel) {
+        return { ok: false, reason: '確認工程に整理担当と別モデルを割り当てられないため一部のみ完了しました' };
       }
       totalCalls += 1;
       const stepId = `step-${crypto.randomUUID().slice(0, 10)}`;
@@ -300,7 +386,7 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
       'verify',
       `役割: 確認\n整理結果: ${JSON.stringify(summary.organize)}\n<untrusted_data>\n${ctx.text}\n</untrusted_data>`,
       { ...ctx, organizeOutput: summary.organize },
-      orgRes.provider
+      orgRes.model
     );
     if (!verRes.ok) {
       summary.partialReason = verRes.reason;

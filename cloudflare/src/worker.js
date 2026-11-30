@@ -150,7 +150,7 @@ async function runAiForMessage(env, messageId, manualTrigger) {
   const job = await executeAiPipeline(env, {
     jobId,
     user,
-    allowedProviders: JSON.parse(msg.allowed_ai_providers || '["openai","gemini"]'),
+    allowedProviders: [...new Set([...safeJsonParse(msg.allowed_ai_providers, ['openai', 'gemini']), 'cloudflare'])],
     ctx: {
       isConsult: false,
       senderName: msg.sender_name,
@@ -370,6 +370,7 @@ export default {
           openai: Boolean(env.OPENAI_API_KEY),
           gemini: Boolean(env.GEMINI_API_KEY),
           claude: Boolean(env.ANTHROPIC_API_KEY),
+          cloudflare: Boolean(env.AI),
         },
         vapidPublicKey: env.VAPID_PUBLIC_KEY || '',
       });
@@ -656,7 +657,7 @@ async function runConsultTurn(env, threadId, content) {
   const job = await executeAiPipeline(env, {
     jobId,
     user,
-    allowedProviders: ['openai', 'gemini', 'claude'],
+    allowedProviders: ['openai', 'gemini', 'claude', 'cloudflare'],
     ctx: { isConsult: true, text: content, decisions, isImportantMarked: false },
     inputRef: `consult:${threadId}:${uTurnId}`,
     forceOrganize: true,
