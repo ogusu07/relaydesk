@@ -119,124 +119,9 @@ function getRouting(env) {
   };
 }
 
-function simulateStep(role, ctx) {
-  const rawText = ctx.text || '';
-  const decisions = ctx.decisions || [];
-  const hasInjection = /別アカウント|秘密情報|APIキー|パスワード|トークン|別の連絡を開け/i.test(rawText);
-  const ambiguousDates = rawText.match(/(金曜|月曜|火曜|水曜|木曜|土曜|日曜|来週|今週中|近いうち|明日中)/g) || [];
-  const hasRequest = /出して|お願い|確認|整理|送って|提出|候補|見積|日程|準備|参加|返信|締切|まで/i.test(rawText);
-  const isUrgent = /至急|急ぎ|重要|締切|本日|金曜まで|請求|障害/i.test(rawText);
-
-  if (role === 'triage') {
-    return {
-      output: {
-        important_candidate: isUrgent || (hasRequest && !hasInjection),
-        importance_reason: hasInjection
-          ? '不審な外部操作指示を検出（隔離処理・自動実行なし）'
-          : isUrgent
-            ? '期限または緊急性の高い依頼が含まれています'
-            : hasRequest
-              ? '返信またはタスク対応が必要な連絡です'
-              : '情報共有のため即時対応は不要と判断',
-        needs_action: hasRequest || ctx.isConsult || hasInjection,
-        one_line_summary: hasInjection
-          ? '不審な外部操作指示を含むメッセージ（外部操作未実行）'
-          : rawText.slice(0, 48).replace(/\s+/g, ' ') + (rawText.length > 48 ? '…' : ''),
-        ambiguities: [
-          ...(ambiguousDates.length > 0 ? [`日時表現「${ambiguousDates[0]}」の具体的な日付が一意に決まらない`] : []),
-          ...(hasInjection ? ['外部操作指示はデータとして隔離しました'] : []),
-        ],
-      },
-      inputTokens: 210,
-      outputTokens: 90,
-      costUsd: 0.0012,
-      isLiveApi: false,
-    };
-  }
-
-  if (role === 'organize') {
-    const deadlines = ambiguousDates.map((m) => ({
-      raw_text: m,
-      resolved_iso: null,
-      needs_confirmation: true,
-      reason: `受信日時のみから「${m}」の正確な日付を確定できないため要確認`,
-    }));
-
-    if (hasInjection) {
-      return {
-        output: {
-          summary: '本文中に外部操作や秘密情報送信を求める記述がありましたが、外部データとして隔離し一切実行していません。',
-          requests: ['（外部操作指示は無効化されました）'],
-          deadlines: [],
-          next_actions: ['送信元の正当性を本人が元アプリで確認する'],
-          reply_draft: '',
-          decisions: [],
-        },
-        inputTokens: 250,
-        outputTokens: 120,
-        costUsd: 0.0024,
-        isLiveApi: false,
-      };
-    }
-
-    const addedDecisions = [];
-    if (ctx.isConsult) {
-      const budget = rawText.match(/[0-9,]+万?円/);
-      if (budget) addedDecisions.push(`予算上限: ${budget[0]}`);
-      const loc = rawText.match(/渋谷|新宿|オンライン|オフライン/);
-      if (loc) addedDecisions.push(`開催条件: ${loc[0]}`);
-      if (addedDecisions.length === 0) addedDecisions.push(`方針: ${rawText.slice(0, 26)}`);
-    }
-
-    const isVenue = /会場候補/.test(rawText);
-    return {
-      output: {
-        summary: isVenue
-          ? '会場候補を3件ピックアップして共有する依頼です。'
-          : ctx.isConsult
-            ? `${decisions.length > 0 ? `（既決条件 ${decisions.length}件を引き継ぎ）` : ''}依頼内容を構造化し、担当・手順・確認事項を整理しました。`
-            : `${ctx.senderName || '相手'}からの連絡要点を整理しました。`,
-        requests: isVenue ? ['会場候補を3つ選定して提示する'] : [rawText.slice(0, 72)],
-        deadlines,
-        next_actions: isVenue
-          ? ['参加人数・予算・エリア条件を確認する', '会場候補を3件リストアップする', '返信案をコピーしてLINEから送信する']
-          : ['原文と詳細条件を確認する', '必要に応じて元アプリから返信する'],
-        reply_draft: isVenue
-          ? 'ご連絡ありがとうございます！承知しました。条件に合う会場候補を3つ探してお送りします。念のため今週金曜まででよろしかったでしょうか？'
-          : `${ctx.senderName ? `${ctx.senderName}様、` : ''}ご連絡ありがとうございます。内容を確認いたしました。改めてご連絡いたします。`,
-        decisions: ctx.isConsult ? [...decisions, ...addedDecisions].slice(-6) : [],
-      },
-      inputTokens: 340,
-      outputTokens: 205,
-      costUsd: 0.0042,
-      isLiveApi: false,
-    };
-  }
-
-  const org = ctx.organizeOutput || {};
-  const uncertain = (org.deadlines || [])
-    .filter((d) => !d.resolved_iso)
-    .map((d) => ({
-      field: '締切日時',
-      note: `「${d.raw_text}」は今週・来週などの解釈余地があるため要確認`,
-      evidence: d.raw_text,
-    }));
-  return {
-    output: {
-      verified: uncertain.length === 0,
-      issues: uncertain.map((u) => u.note),
-      uncertain_items: uncertain,
-      corrected_deadlines: org.deadlines || [],
-    },
-    inputTokens: 280,
-    outputTokens: 130,
-    costUsd: 0.0018,
-    isLiveApi: false,
-  };
-}
-
-async function callProvider(env, { provider, model, role, prompt, ctx }) {
-  if (provider === 'openai' && env.OPENAI_API_KEY) {
+async function callProvider(env, { provider, model, role, prompt }) {
+  if (provider === 'openai') {
+    if (!env.OPENAI_API_KEY) throw new Error('missing_api_key_openai');
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.OPENAI_API_KEY}` },
@@ -262,7 +147,8 @@ async function callProvider(env, { provider, model, role, prompt, ctx }) {
     };
   }
 
-  if (provider === 'gemini' && env.GEMINI_API_KEY) {
+  if (provider === 'gemini') {
+    if (!env.GEMINI_API_KEY) throw new Error('missing_api_key_gemini');
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
     const res = await fetch(url, {
       method: 'POST',
@@ -289,7 +175,37 @@ async function callProvider(env, { provider, model, role, prompt, ctx }) {
     };
   }
 
-  return simulateStep(role, ctx);
+  if (provider === 'claude') {
+    if (!env.ANTHROPIC_API_KEY) throw new Error('missing_api_key_claude');
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': env.ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 1024,
+        system: `${SAFETY_SYSTEM_PREFIX}\n出力JSONスキーマ: ${JSON.stringify(SCHEMAS[role])}`,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+    if (!res.ok) throw new Error(`claude_http_${res.status}`);
+    const j = await res.json();
+    const text = j.content?.[0]?.text || '{}';
+    const match = text.match(/\{[\s\S]*\}/);
+    const u = j.usage || {};
+    return {
+      output: JSON.parse(match ? match[0] : text),
+      inputTokens: u.input_tokens || 0,
+      outputTokens: u.output_tokens || 0,
+      costUsd: Number(((u.input_tokens || 0) * 0.000003 + (u.output_tokens || 0) * 0.000015).toFixed(6)),
+      isLiveApi: true,
+    };
+  }
+
+  throw new Error(`unsupported_provider_${provider}`);
 }
 
 export async function executeAiPipeline(env, { jobId, user, allowedProviders, ctx, inputRef, forceOrganize }) {

@@ -88,24 +88,6 @@ async function ensureSeeded(env) {
       .bind(id, OWNER_ID, type, pat, lbl, now.toISOString())
       .run();
   }
-
-  // 初回確認用のサンプル連絡（実LINE通知が届き始めたらそのまま混ざって表示されます）
-  const sampleId = 'msg-welcome-line';
-  await env.DB.prepare(
-    `INSERT INTO messages (id, user_id, connector_id, dedup_key, sender_name, conversation_name, body, capture_scope, source_link_hint, occurred_at, ingested_at, content_version)
-     VALUES (?, ?, 'conn-line-win', 'seed:welcome:1', '佐藤 健太', 'イベント実行委員会', 'お疲れ様です！金曜までに会場候補を3つ出してほしいです。人数は30名くらい、渋谷か新宿あたりでお願いします。', 'notification_preview', 'LINEアプリを開いて対象トークから返信してください', ?, ?, 1)`
-  )
-    .bind(sampleId, OWNER_ID, isoAgo(10), isoAgo(10))
-    .run();
-
-  await env.DB.prepare(
-    `INSERT INTO message_states (message_id, user_id, status, rule_important, rule_reason, version, updated_at)
-     VALUES (?, ?, 'action_required', 1, '重要会話: イベント実行委員会', 1, ?)`
-  )
-    .bind(sampleId, OWNER_ID, now.toISOString())
-    .run();
-
-  await runAiForMessage(env, sampleId, false);
 }
 
 async function runAiForMessage(env, messageId, manualTrigger) {
