@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { openDatabase, safeLog } from './db.js';
@@ -402,13 +403,13 @@ export function createApp({ dbPath } = {}) {
   return { app, db, orchestrator };
 }
 
-// 直接起動された場合のみサーバーをリッスン
-if (process.argv[1] && import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/')}`) {
+// 直接起動された場合のみサーバーをリッスン (Windows/Linux両対応)
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { app, db, orchestrator } = createApp();
   await seedInitialData(db, orchestrator);
   startBackgroundScheduler(db);
   const port = Number(process.env.PORT || 8787);
-  app.listen(port, () => {
+  app.listen(port, '0.0.0.0', () => {
     safeLog('server_started', { status: `listening_${port}` });
   });
 }
