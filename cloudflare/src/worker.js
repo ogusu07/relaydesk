@@ -141,10 +141,10 @@ async function runAiForMessage(env, messageId, manualTrigger) {
   }
 
   await env.DB.prepare(
-    `INSERT INTO ai_jobs (id, user_id, target_type, target_id, target_version, idempotency_key, status, status_reason, created_at, updated_at)
-     VALUES (?, ?, 'message', ?, ?, ?, 'running', '', ?, ?)`
+    `INSERT INTO ai_jobs (id, user_id, target_type, target_id, target_version, idempotency_key, status, status_reason, project_id, created_at, updated_at)
+     VALUES (?, ?, 'message', ?, ?, ?, 'running', '', ?, ?, ?)`
   )
-    .bind(jobId, OWNER_ID, messageId, msg.content_version, idempotencyKey, now, now)
+    .bind(jobId, OWNER_ID, messageId, msg.content_version, idempotencyKey, msg.project_id || null, now, now)
     .run();
 
   const job = await executeAiPipeline(env, {
@@ -398,6 +398,7 @@ export default {
       await runMaintenance(env);
       const tab = url.searchParams.get('tab') || 'all';
       const connectorId = url.searchParams.get('connectorId') || '';
+      const projectId = url.searchParams.get('projectId') || '';
       const q = (url.searchParams.get('q') || '').toLowerCase();
 
       const { results: rows } = await env.DB.prepare(
@@ -414,6 +415,7 @@ export default {
       for (const r of rows) {
         const imp = resolveImportance(r);
         if (connectorId && r.connector_id !== connectorId) continue;
+        if (projectId && r.project_id !== projectId) continue;
         if (tab === 'important' && !imp.important) continue;
         if (tab === 'action_required' && r.user_status !== 'action_required') continue;
         if (tab === 'snoozed' && r.user_status !== 'snoozed') continue;
@@ -496,6 +498,253 @@ export default {
     if (msgAiMatch && request.method === 'POST') {
       const id = decodeURIComponent(msgAiMatch[1]);
       return json({ result: await runAiForMessage(env, id, true) });
+    }
+
+    // /api/messages/:id/assign-project
+    const msgAssignMatch = url.pathname.match(/^\/api\/messages\/([^/]+)\/assign-project$/);
+    if (msgAssignMatch && request.method === 'POST') {
+      const id = decodeURIComponent(msgAssignMatch[1]);
+      const b = await request.json();
+      const projectId = b.project_id || null;
+      await env.DB.prepare('UPDATE messages SET project_id = ? WHERE id = ? AND user_id = ?')
+        .bind(projectId, id, OWNER_ID)
+        .run();
+      await env.DB.prepare(`UPDATE ai_jobs SET project_id = ? WHERE target_type = 'message' AND target_id = ? AND user_id = ?`)
+        .bind(projectId, id, OWNER_ID)
+        .run();
+      return json({ ok: true, message_id: id, project_id: projectId });
+    }
+
+    // /api/messages/:id/create-task
+    const msgCreateTaskMatch = url.pathname.match(/^\/api\/messages\/([^/]+)\/create-task$/);
+    if (msgCreateTaskMatch && request.method === 'POST') {
+      const id = decodeURIComponent(msgCreateTaskMatch[1]);
+      const msg = await env.DB.prepare('SELECT id, project_id, conversation_name FROM messages WHERE id = ? AND user_id = ?')
+        .bind(id, OWNER_ID)
+        .first();
+      if (!msg) return json({ error: 'not_found' }, 404);
+      const b = await request.json();
+      const title = String(b.title || msg.conversation_name || '新規タスク').trim();
+      if (!title) return json({ error: 'title_required' }, 400);
+      const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
+      const nowMs = Date.now();
+      const projectId = b.project_id !== undefined ? (b.project_id || null) : (msg.project_id || null);
+      const dueAt = b.due_at ? Number(b.due_at) : null;
+      await env.DB.prepare(
+        `INSERT INTO tasks (id, user_id, project_id, title, detail, assignee_type, assignee_label, due_at, status, approval_status, source_message_id, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', 'approved', ?, 'user', ?, ?)`
+      )
+        .bind(
+          taskId,
+          OWNER_ID,
+          projectId,
+          title,
+          String(b.detail || ''),
+          b.assignee_type === 'ai' ? 'ai' : 'human',
+          String(b.assignee_label || '自分'),
+          dueAt,
+          msg.id,
+          nowMs,
+          nowMs
+        )
+        .run();
+      return json({ task: await env.DB.prepare('SELECT * FROM tasks WHERE id = ?').bind(taskId).first() }, 201);
+    }
+
+    // ============================================================
+    // Projects & Tasks API
+    // ============================================================
+    if (url.pathname === '/api/projects' && request.method === 'GET') {
+      const includeArchived = url.searchParams.get('includeArchived') === 'true';
+      const { results: projs } = await env.DB.prepare(
+        includeArchived
+          ? 'SELECT * FROM projects WHERE user_id = ? ORDER BY updated_at DESC'
+          : `SELECT * FROM projects WHERE user_id = ? AND status = 'active' ORDER BY updated_at DESC`
+      )
+        .bind(OWNER_ID)
+        .all();
+
+      const enriched = [];
+      for (const p of projs) {
+        const taskStats = await env.DB.prepare(
+          `SELECT
+             SUM(CASE WHEN status != 'done' AND approval_status = 'approved' THEN 1 ELSE 0 END) as open_tasks,
+             SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END) as pending_tasks
+           FROM tasks WHERE user_id = ? AND project_id = ?`
+        )
+          .bind(OWNER_ID, p.id)
+          .first();
+        const msgStats = await env.DB.prepare(
+          `SELECT
+             COUNT(*) as total_messages,
+             SUM(CASE WHEN s.status IN ('inbox', 'action_required') THEN 1 ELSE 0 END) as unread_messages
+           FROM messages m JOIN message_states s ON s.message_id = m.id
+           WHERE m.user_id = ? AND m.project_id = ?`
+        )
+          .bind(OWNER_ID, p.id)
+          .first();
+        const lastJob = await env.DB.prepare(
+          `SELECT updated_at FROM ai_jobs WHERE user_id = ? AND project_id = ? ORDER BY updated_at DESC LIMIT 1`
+        )
+          .bind(OWNER_ID, p.id)
+          .first();
+
+        enriched.push({
+          ...p,
+          open_task_count: Number(taskStats?.open_tasks || 0),
+          pending_task_count: Number(taskStats?.pending_tasks || 0),
+          message_count: Number(msgStats?.total_messages || 0),
+          unread_message_count: Number(msgStats?.unread_messages || 0),
+          last_ai_run_at: lastJob?.updated_at || null,
+        });
+      }
+      return json({ projects: enriched });
+    }
+
+    if (url.pathname === '/api/projects' && request.method === 'POST') {
+      const b = await request.json();
+      const name = String(b.name || '').trim();
+      if (!name) return json({ error: 'name_required' }, 400);
+      const id = `proj-${crypto.randomUUID().slice(0, 10)}`;
+      const nowMs = Date.now();
+      await env.DB.prepare(
+        `INSERT INTO projects (id, user_id, name, description, color, icon, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`
+      )
+        .bind(id, OWNER_ID, name, String(b.description || ''), String(b.color || '#4f46e5'), String(b.icon || 'folder'), nowMs, nowMs)
+        .run();
+      return json({ project: await env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(id).first() }, 201);
+    }
+
+    const projAgentRunsMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/agent-runs$/);
+    if (projAgentRunsMatch && request.method === 'GET') {
+      const id = decodeURIComponent(projAgentRunsMatch[1]);
+      const { results: jobRows } = await env.DB.prepare(
+        `SELECT id FROM ai_jobs WHERE user_id = ? AND project_id = ? ORDER BY created_at DESC LIMIT 30`
+      )
+        .bind(OWNER_ID, id)
+        .all();
+      const runs = [];
+      for (const jr of jobRows) {
+        const full = await getJobWithSteps(env, jr.id);
+        if (full) runs.push(full);
+      }
+      return json({ runs });
+    }
+
+    const projMatch = url.pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (projMatch && request.method === 'PATCH') {
+      const id = decodeURIComponent(projMatch[1]);
+      const cur = await env.DB.prepare('SELECT * FROM projects WHERE id = ? AND user_id = ?').bind(id, OWNER_ID).first();
+      if (!cur) return json({ error: 'not_found' }, 404);
+      const b = await request.json();
+      await env.DB.prepare(
+        `UPDATE projects SET name = ?, description = ?, color = ?, icon = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?`
+      )
+        .bind(
+          b.name !== undefined ? String(b.name).trim() || cur.name : cur.name,
+          b.description !== undefined ? String(b.description) : cur.description,
+          b.color ?? cur.color,
+          b.icon ?? cur.icon,
+          b.status === 'archived' || b.status === 'active' ? b.status : cur.status,
+          Date.now(),
+          id,
+          OWNER_ID
+        )
+        .run();
+      return json({ project: await env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(id).first() });
+    }
+
+    if (projMatch && request.method === 'DELETE') {
+      const id = decodeURIComponent(projMatch[1]);
+      await env.DB.prepare('UPDATE messages SET project_id = NULL WHERE project_id = ? AND user_id = ?').bind(id, OWNER_ID).run();
+      await env.DB.prepare('UPDATE tasks SET project_id = NULL WHERE project_id = ? AND user_id = ?').bind(id, OWNER_ID).run();
+      await env.DB.prepare('DELETE FROM projects WHERE id = ? AND user_id = ?').bind(id, OWNER_ID).run();
+      return json({ ok: true });
+    }
+
+    if (url.pathname === '/api/tasks' && request.method === 'GET') {
+      const projectId = url.searchParams.get('project_id');
+      const status = url.searchParams.get('status');
+      let sql = 'SELECT * FROM tasks WHERE user_id = ?';
+      const binds = [OWNER_ID];
+      if (projectId === '__unassigned__') {
+        sql += ' AND project_id IS NULL';
+      } else if (projectId) {
+        sql += ' AND project_id = ?';
+        binds.push(projectId);
+      }
+      if (status) {
+        sql += ' AND status = ?';
+        binds.push(status);
+      }
+      sql += ' ORDER BY CASE WHEN approval_status = "pending" THEN 0 ELSE 1 END, COALESCE(due_at, 9999999999999) ASC, created_at DESC';
+      const { results } = await env.DB.prepare(sql).bind(...binds).all();
+      return json({ tasks: results });
+    }
+
+    if (url.pathname === '/api/tasks' && request.method === 'POST') {
+      const b = await request.json();
+      const title = String(b.title || '').trim();
+      if (!title) return json({ error: 'title_required' }, 400);
+      const id = `task-${crypto.randomUUID().slice(0, 10)}`;
+      const nowMs = Date.now();
+      await env.DB.prepare(
+        `INSERT INTO tasks (id, user_id, project_id, title, detail, assignee_type, assignee_label, due_at, status, approval_status, source_message_id, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          id,
+          OWNER_ID,
+          b.project_id || null,
+          title,
+          String(b.detail || ''),
+          b.assignee_type === 'ai' ? 'ai' : 'human',
+          String(b.assignee_label || '自分'),
+          b.due_at ? Number(b.due_at) : null,
+          ['todo', 'doing', 'done'].includes(b.status) ? b.status : 'todo',
+          ['approved', 'pending', 'rejected'].includes(b.approval_status) ? b.approval_status : 'approved',
+          b.source_message_id || null,
+          b.created_by === 'ai' ? 'ai' : 'user',
+          nowMs,
+          nowMs
+        )
+        .run();
+      return json({ task: await env.DB.prepare('SELECT * FROM tasks WHERE id = ?').bind(id).first() }, 201);
+    }
+
+    const taskMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)$/);
+    if (taskMatch && request.method === 'PATCH') {
+      const id = decodeURIComponent(taskMatch[1]);
+      const cur = await env.DB.prepare('SELECT * FROM tasks WHERE id = ? AND user_id = ?').bind(id, OWNER_ID).first();
+      if (!cur) return json({ error: 'not_found' }, 404);
+      const b = await request.json();
+      await env.DB.prepare(
+        `UPDATE tasks
+         SET project_id = ?, title = ?, detail = ?, assignee_type = ?, assignee_label = ?, due_at = ?, status = ?, approval_status = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      )
+        .bind(
+          b.project_id !== undefined ? (b.project_id || null) : cur.project_id,
+          b.title !== undefined ? String(b.title).trim() || cur.title : cur.title,
+          b.detail !== undefined ? String(b.detail) : cur.detail,
+          b.assignee_type === 'ai' || b.assignee_type === 'human' ? b.assignee_type : cur.assignee_type,
+          b.assignee_label !== undefined ? String(b.assignee_label) : cur.assignee_label,
+          b.due_at !== undefined ? (b.due_at ? Number(b.due_at) : null) : cur.due_at,
+          ['todo', 'doing', 'done'].includes(b.status) ? b.status : cur.status,
+          ['approved', 'pending', 'rejected'].includes(b.approval_status) ? b.approval_status : cur.approval_status,
+          Date.now(),
+          id,
+          OWNER_ID
+        )
+        .run();
+      return json({ task: await env.DB.prepare('SELECT * FROM tasks WHERE id = ?').bind(id).first() });
+    }
+
+    if (taskMatch && request.method === 'DELETE') {
+      const id = decodeURIComponent(taskMatch[1]);
+      await env.DB.prepare('DELETE FROM tasks WHERE id = ? AND user_id = ?').bind(id, OWNER_ID).run();
+      return json({ ok: true });
     }
 
     // /api/connectors
@@ -588,15 +837,21 @@ export default {
       const b = await request.json();
       const id = `thread-${crypto.randomUUID().slice(0, 10)}`;
       const now = new Date().toISOString();
+      const projectId = b.project_id || null;
       await env.DB.prepare(
-        `INSERT INTO consult_threads (id, user_id, title, referenced_message_ids, decisions, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', ?, ?)`
+        `INSERT INTO consult_threads (id, user_id, title, referenced_message_ids, decisions, project_id, created_at, updated_at) VALUES (?, ?, ?, ?, '[]', ?, ?, ?)`
       )
-        .bind(id, OWNER_ID, b.title || (b.initial_message || '新しい相談').slice(0, 28), JSON.stringify(b.referenced_message_ids || []), now, now)
+        .bind(id, OWNER_ID, b.title || (b.initial_message || '新しい相談').slice(0, 28), JSON.stringify(b.referenced_message_ids || []), projectId, now, now)
         .run();
       let job = null;
-      if (b.initial_message) job = await runConsultTurn(env, id, b.initial_message);
+      let createdTasks = [];
+      if (b.initial_message) {
+        const res = await runConsultTurn(env, id, b.initial_message);
+        job = res.job;
+        createdTasks = res.createdTasks;
+      }
       const t = await env.DB.prepare('SELECT * FROM consult_threads WHERE id = ?').bind(id).first();
-      return json({ thread: { ...t, referenced_message_ids: JSON.parse(t.referenced_message_ids), decisions: JSON.parse(t.decisions) }, job }, 201);
+      return json({ thread: { ...t, referenced_message_ids: JSON.parse(t.referenced_message_ids), decisions: JSON.parse(t.decisions) }, job, createdTasks }, 201);
     }
 
     const threadMatch = url.pathname.match(/^\/api\/consult\/threads\/([^/]+)$/);
@@ -615,8 +870,8 @@ export default {
     const turnMatch = url.pathname.match(/^\/api\/consult\/threads\/([^/]+)\/turns$/);
     if (turnMatch && request.method === 'POST') {
       const b = await request.json();
-      const job = await runConsultTurn(env, decodeURIComponent(turnMatch[1]), b.content);
-      return json({ job }, 201);
+      const res = await runConsultTurn(env, decodeURIComponent(turnMatch[1]), b.content);
+      return json(res, 201);
     }
 
     // /api/push/subscribe
@@ -645,13 +900,13 @@ async function runConsultTurn(env, threadId, content) {
     .bind(uTurnId, threadId, 'user', content, now)
     .run();
 
-  const decisions = JSON.parse(t.decisions || '[]');
+  const decisions = safeJsonParse(t.decisions, []);
   const jobId = `job-${crypto.randomUUID().slice(0, 12)}`;
   await env.DB.prepare(
-    `INSERT INTO ai_jobs (id, user_id, target_type, target_id, target_version, idempotency_key, status, status_reason, created_at, updated_at)
-     VALUES (?, ?, 'consult', ?, 1, ?, 'running', '', ?, ?)`
+    `INSERT INTO ai_jobs (id, user_id, target_type, target_id, target_version, idempotency_key, status, status_reason, project_id, created_at, updated_at)
+     VALUES (?, ?, 'consult', ?, 1, ?, 'running', '', ?, ?, ?)`
   )
-    .bind(jobId, OWNER_ID, threadId, `consult:${threadId}:${uTurnId}`, now, now)
+    .bind(jobId, OWNER_ID, threadId, `consult:${threadId}:${uTurnId}`, t.project_id || null, now, now)
     .run();
 
   const job = await executeAiPipeline(env, {
@@ -663,7 +918,45 @@ async function runConsultTurn(env, threadId, content) {
     forceOrganize: true,
   });
 
-  const reply = job?.summary?.organize?.summary || job?.summary?.triage?.one_line_summary || '処理完了';
+  // AIが構造化したタスク候補があれば「承認待ち (approval_status='pending', created_by='ai')」として登録
+  const createdTasks = [];
+  const suggested = job?.summary?.organize?.suggested_tasks || [];
+  const nowMs = Date.now();
+  for (const st of suggested.slice(0, 6)) {
+    if (!st.title) continue;
+    let dueAt = null;
+    if (st.due_iso_jst) {
+      const parsed = Date.parse(st.due_iso_jst);
+      if (!Number.isNaN(parsed)) dueAt = parsed;
+    }
+    const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;
+    await env.DB.prepare(
+      `INSERT INTO tasks (id, user_id, project_id, title, detail, assignee_type, assignee_label, due_at, status, approval_status, source_message_id, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'todo', 'pending', NULL, 'ai', ?, ?)`
+    )
+      .bind(
+        taskId,
+        OWNER_ID,
+        t.project_id || null,
+        st.title,
+        st.detail || '',
+        st.assignee_type === 'ai' ? 'ai' : 'human',
+        st.assignee_label || '自分',
+        dueAt,
+        nowMs,
+        nowMs
+      )
+      .run();
+    createdTasks.push({ id: taskId, title: st.title, assignee_label: st.assignee_label || '自分', due_at: dueAt });
+  }
+
+  let reply = job?.summary?.organize?.summary || job?.summary?.triage?.one_line_summary || 'AI処理が完了しませんでした。';
+  if (createdTasks.length > 0) {
+    reply += `\n\n【承認待ちタスクを ${createdTasks.length} 件生成しました】プロジェクトの「タスク」タブから承認または却下できます。`;
+  } else if (/タスク|担当|期限/.test(content) && job?.status === 'completed') {
+    reply += '\n\n（※構造化タスクの抽出条件に一致する項目がなかったため、自動タスク化は行っていません）';
+  }
+
   const nextDecisions = job?.summary?.organize?.decisions || decisions;
   const doneAt = new Date().toISOString();
   await env.DB.prepare('INSERT INTO consult_turns (id, thread_id, role, content, ai_job_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -672,5 +965,5 @@ async function runConsultTurn(env, threadId, content) {
   await env.DB.prepare('UPDATE consult_threads SET decisions = ?, updated_at = ? WHERE id = ?')
     .bind(JSON.stringify(nextDecisions), doneAt, threadId)
     .run();
-  return job;
+  return { job, createdTasks };
 }

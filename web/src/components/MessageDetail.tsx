@@ -3,22 +3,36 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   ChevronUp,
   Clock,
   Copy,
   ExternalLink,
+  FolderKanban,
   ShieldAlert,
   Sparkles,
   Star,
 } from 'lucide-react';
-import type { MessageItem, UserMessageStatus } from '../types';
+import type { MessageItem, Project, UserMessageStatus } from '../types';
 import { SnoozeModal } from './SnoozeModal';
+import { CreateTaskModal } from './CreateTaskModal';
 
 interface Props {
   message: MessageItem;
+  projects: Project[];
   onBack?: () => void;
   onUpdateState: (patch: { status?: UserMessageStatus; snooze_until?: string | null; manual_important?: number | null }) => void;
+  onAssignProject: (projectId: string | null) => Promise<void>;
+  onQuickCreateProject: (name: string) => Promise<string | null>;
+  onCreateTaskFromMessage: (payload: {
+    title: string;
+    detail: string;
+    project_id: string | null;
+    assignee_type: 'human' | 'ai';
+    assignee_label: string;
+    due_at: number | null;
+  }) => Promise<void>;
   onRunAi: () => Promise<void>;
   runningAi: boolean;
 }
@@ -47,11 +61,23 @@ export function formatLocalTime(iso: string | null | undefined): string {
   }).format(new Date(iso));
 }
 
-export const MessageDetail: React.FC<Props> = ({ message, onBack, onUpdateState, onRunAi, runningAi }) => {
+export const MessageDetail: React.FC<Props> = ({
+  message,
+  projects,
+  onBack,
+  onUpdateState,
+  onAssignProject,
+  onQuickCreateProject,
+  onCreateTaskFromMessage,
+  onRunAi,
+  runningAi,
+}) => {
   const [showSnooze, setShowSnooze] = useState(false);
+  const [showTaskModal, setShowTaskModal] = useState(false);
   const [showTrace, setShowTrace] = useState(true);
   const [copied, setCopied] = useState(false);
   const [sourceHintOpen, setSourceHintOpen] = useState(false);
+  const [taskCreatedNotice, setTaskCreatedNotice] = useState('');
 
   const latestJob = message.ai_jobs?.[0] || message.latest_ai_job || null;
   const summary = latestJob?.summary || null;
@@ -128,6 +154,42 @@ export const MessageDetail: React.FC<Props> = ({ message, onBack, onUpdateState,
             <CheckCircle2 size={14} /> 完了
           </button>
 
+          <button className="btn btn-sm btn-secondary" onClick={() => setShowTaskModal(true)}>
+            <CheckSquare size={14} /> タスク化
+          </button>
+
+          <div className="row-gap">
+            <FolderKanban size={14} className="muted" />
+            <select
+              className="select"
+              style={{ padding: '5px 8px', fontSize: 12 }}
+              value={message.project_id || ''}
+              aria-label="プロジェクトに振り分け"
+              onChange={async (e) => {
+                const val = e.target.value;
+                if (val === '__new__') {
+                  const name = window.prompt('新しいプロジェクト名を入力してください');
+                  if (name && name.trim()) {
+                    const newId = await onQuickCreateProject(name.trim());
+                    if (newId) await onAssignProject(newId);
+                  }
+                  return;
+                }
+                await onAssignProject(val || null);
+              }}
+            >
+              <option value="">プロジェクト未設定</option>
+              {projects
+                .filter((p) => p.status === 'active')
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              <option value="__new__">+ 新規プロジェクトを作成…</option>
+            </select>
+          </div>
+
           {message.source_link ? (
             <a
               href={message.source_link}
@@ -152,6 +214,7 @@ export const MessageDetail: React.FC<Props> = ({ message, onBack, onUpdateState,
             {message.source_link_hint || '元アプリを開いて該当トークから返信してください（本アプリから自動返信は行いません）。'}
           </div>
         )}
+        {taskCreatedNotice && <div className="info-banner small">{taskCreatedNotice}</div>}
       </div>
 
       <div className="detail-body">
@@ -323,6 +386,21 @@ export const MessageDetail: React.FC<Props> = ({ message, onBack, onUpdateState,
           onSelect={(iso) => {
             setShowSnooze(false);
             onUpdateState({ status: 'snoozed', snooze_until: iso });
+          }}
+        />
+      )}
+
+      {showTaskModal && (
+        <CreateTaskModal
+          initialTitle={summary?.organize?.requests?.[0] || message.conversation_name}
+          initialDetail={summary?.organize?.summary || message.body.slice(0, 140)}
+          initialProjectId={message.project_id || null}
+          initialDueIso={summary?.organize?.deadlines?.[0]?.resolved_iso || null}
+          projects={projects}
+          onClose={() => setShowTaskModal(false)}
+          onSubmit={async (payload) => {
+            await onCreateTaskFromMessage(payload);
+            setTaskCreatedNotice(`タスク「${payload.title}」を登録しました（プロジェクト画面のタスクタブで確認できます）`);
           }}
         />
       )}

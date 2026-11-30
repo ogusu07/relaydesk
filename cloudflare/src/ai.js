@@ -22,7 +22,7 @@ const SCHEMAS = {
   organize: {
     type: 'object',
     additionalProperties: false,
-    required: ['summary', 'requests', 'deadlines', 'next_actions', 'reply_draft', 'decisions'],
+    required: ['summary', 'requests', 'deadlines', 'next_actions', 'reply_draft', 'decisions', 'suggested_tasks'],
     properties: {
       summary: { type: 'string' },
       requests: { type: 'array', items: { type: 'string' } },
@@ -43,6 +43,21 @@ const SCHEMAS = {
       next_actions: { type: 'array', items: { type: 'string' } },
       reply_draft: { type: 'string' },
       decisions: { type: 'array', items: { type: 'string' } },
+      suggested_tasks: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['title', 'detail', 'assignee_type', 'assignee_label', 'due_iso_jst'],
+          properties: {
+            title: { type: 'string' },
+            detail: { type: 'string' },
+            assignee_type: { type: 'string' },
+            assignee_label: { type: 'string' },
+            due_iso_jst: { type: ['string', 'null'] },
+          },
+        },
+      },
     },
   },
   verify: {
@@ -156,6 +171,17 @@ function normalizeRoleOutput(role, obj) {
       next_actions: Array.isArray(obj.next_actions) ? obj.next_actions.map(String) : [],
       reply_draft: String(obj.reply_draft || ''),
       decisions: Array.isArray(obj.decisions) ? obj.decisions.map(String) : [],
+      suggested_tasks: Array.isArray(obj.suggested_tasks)
+        ? obj.suggested_tasks
+            .filter((t) => t && t.title)
+            .map((t) => ({
+              title: String(t.title).slice(0, 120),
+              detail: String(t.detail || ''),
+              assignee_type: t.assignee_type === 'ai' ? 'ai' : 'human',
+              assignee_label: String(t.assignee_label || '自分'),
+              due_iso_jst: t.due_iso_jst ? String(t.due_iso_jst) : null,
+            }))
+        : [],
     };
   }
   return {
@@ -364,9 +390,19 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
 
   if (!forceOrganize && !summary.triage.needs_action) return finalize('completed', '');
 
+  const jstNowStr = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date());
+
   const orgRes = await runStep(
     'organize',
-    `役割: 整理・下書き\n仕分け結果: ${JSON.stringify(summary.triage)}\n既決事項: ${JSON.stringify(ctx.decisions || [])}\n<untrusted_data>\n${ctx.text}\n</untrusted_data>`,
+    `役割: 整理・下書き\n現在日時(JST): ${jstNowStr}\n指示: 相対的な期限表現（「金曜まで」「明日」等）は現在日時(JST)基準で ISO8601 (+09:00) に解決し、具体的な作業・担当・期限があれば suggested_tasks 配列に必ず構造化して含めること。\n仕分け結果: ${JSON.stringify(summary.triage)}\n既決事項: ${JSON.stringify(ctx.decisions || [])}\n<untrusted_data>\n${ctx.text}\n</untrusted_data>`,
     { ...ctx, triageOutput: summary.triage }
   );
   if (!orgRes.ok) {

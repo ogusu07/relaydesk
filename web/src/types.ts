@@ -87,6 +87,7 @@ export interface AiJob {
 export interface MessageItem {
   id: string;
   connector_id: string;
+  project_id?: string | null;
   provider: ProviderType;
   account_label: string;
   ai_enabled: number;
@@ -136,11 +137,46 @@ export interface ConsultTurn {
 export interface ConsultThread {
   id: string;
   title: string;
+  project_id?: string | null;
   referenced_message_ids: string[];
   decisions: string[];
   created_at: string;
   updated_at: string;
   turns?: ConsultTurn[];
+}
+
+export interface Project {
+  id: string;
+  user_id: string;
+  name: string;
+  description: string;
+  color: string;
+  icon: string;
+  status: 'active' | 'archived';
+  created_at: number;
+  updated_at: number;
+  open_task_count?: number;
+  pending_task_count?: number;
+  message_count?: number;
+  unread_message_count?: number;
+  last_ai_run_at?: string | null;
+}
+
+export interface TaskItem {
+  id: string;
+  user_id: string;
+  project_id: string | null;
+  title: string;
+  detail: string;
+  assignee_type: 'human' | 'ai';
+  assignee_label: string;
+  due_at: number | null;
+  status: 'todo' | 'doing' | 'done';
+  approval_status: 'approved' | 'pending' | 'rejected';
+  source_message_id: string | null;
+  created_by: 'user' | 'ai';
+  created_at: number;
+  updated_at: number;
 }
 
 export interface UserProfile {

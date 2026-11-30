@@ -139,12 +139,36 @@ html, body, #root {
   display: none;
 }
 
-/* Inbox Layout */
-.inbox-layout {
+/* Inbox & Projects Layout */
+.inbox-layout, .projects-layout {
   display: grid;
-  grid-template-columns: 400px 1fr;
+  grid-template-columns: 380px 1fr;
   height: 100%;
   overflow: hidden;
+}
+
+.task-add-grid {
+  display: grid;
+  grid-template-columns: 1fr 120px 120px 180px auto;
+  gap: 8px;
+}
+
+.task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.two-col-compact {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
 }
 
 .list-pane {
@@ -984,7 +1008,7 @@ html, body, #root {
   }
   .mobile-bottom-nav {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     background: var(--surface);
     border-top: 1px solid var(--border);
     padding: 6px 0 calc(6px + env(safe-area-inset-bottom));
@@ -1005,14 +1029,19 @@ html, body, #root {
     color: var(--primary);
     font-weight: 700;
   }
-  .inbox-layout {
+  .inbox-layout, .projects-layout {
     grid-template-columns: 1fr;
   }
-  .inbox-layout.has-selection .list-pane {
+  .inbox-layout.has-selection .list-pane,
+  .projects-layout.has-selection .list-pane {
     display: none;
   }
-  .inbox-layout:not(.has-selection) .detail-wrapper {
+  .inbox-layout:not(.has-selection) .detail-wrapper,
+  .projects-layout:not(.has-selection) .detail-wrapper {
     display: none;
+  }
+  .task-add-grid, .two-col-compact {
+    grid-template-columns: 1fr;
   }
   .consult-layout {
     grid-template-columns: 1fr;

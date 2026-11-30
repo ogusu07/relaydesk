@@ -1,9 +1,12 @@
 import { demoStore } from '../data/demoStore';
 import type {
+  AiJob,
   Connector,
   ConsultThread,
   ImportanceRule,
   MessageItem,
+  Project,
+  TaskItem,
   UserMessageStatus,
   UserProfile,
 } from '../types';
@@ -149,11 +152,12 @@ export const client = {
     return apiFetch<{ user: UserProfile }>('/api/me', { method: 'PATCH', body: JSON.stringify(patch) });
   },
 
-  async getMessages(params: { tab?: string; connectorId?: string; q?: string }): Promise<{ messages: MessageItem[] }> {
+  async getMessages(params: { tab?: string; connectorId?: string; projectId?: string; q?: string }): Promise<{ messages: MessageItem[] }> {
     if ((await detectMode()) === 'demo') return demoStore.getMessages(params);
     const sp = new URLSearchParams();
     if (params.tab) sp.set('tab', params.tab);
     if (params.connectorId) sp.set('connectorId', params.connectorId);
+    if (params.projectId) sp.set('projectId', params.projectId);
     if (params.q) sp.set('q', params.q);
     return apiFetch(`/api/messages?${sp.toString()}`);
   },
@@ -265,7 +269,7 @@ export const client = {
     return apiFetch(`/api/consult/threads/${encodeURIComponent(id)}`);
   },
 
-  async createThread(payload: { title?: string; referenced_message_ids: string[]; initial_message: string }): Promise<{ thread: ConsultThread; job: unknown }> {
+  async createThread(payload: { title?: string; project_id?: string | null; referenced_message_ids: string[]; initial_message: string }): Promise<{ thread: ConsultThread; job: unknown; createdTasks?: unknown[] }> {
     if ((await detectMode()) === 'demo') return demoStore.createThread(payload);
     return apiFetch('/api/consult/threads', { method: 'POST', body: JSON.stringify(payload) });
   },
@@ -275,6 +279,81 @@ export const client = {
     return apiFetch(`/api/consult/threads/${encodeURIComponent(threadId)}/turns`, {
       method: 'POST',
       body: JSON.stringify({ content }),
+    });
+  },
+
+  // Projects & Tasks
+  async getProjects(includeArchived = false): Promise<{ projects: Project[] }> {
+    if ((await detectMode()) === 'demo') return { projects: [] };
+    return apiFetch(`/api/projects?includeArchived=${includeArchived ? 'true' : 'false'}`);
+  },
+
+  async createProject(payload: { name: string; description?: string; color?: string }): Promise<{ project: Project }> {
+    return apiFetch('/api/projects', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  async updateProject(id: string, patch: Partial<Project>): Promise<{ project: Project }> {
+    return apiFetch(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  },
+
+  async deleteProject(id: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  async getProjectAgentRuns(id: string): Promise<{ runs: AiJob[] }> {
+    if ((await detectMode()) === 'demo') return { runs: [] };
+    return apiFetch(`/api/projects/${encodeURIComponent(id)}/agent-runs`);
+  },
+
+  async getTasks(params?: { project_id?: string; status?: string }): Promise<{ tasks: TaskItem[] }> {
+    if ((await detectMode()) === 'demo') return { tasks: [] };
+    const sp = new URLSearchParams();
+    if (params?.project_id) sp.set('project_id', params.project_id);
+    if (params?.status) sp.set('status', params.status);
+    const qs = sp.toString();
+    return apiFetch(`/api/tasks${qs ? `?${qs}` : ''}`);
+  },
+
+  async createTask(payload: {
+    project_id?: string | null;
+    title: string;
+    detail?: string;
+    assignee_type?: 'human' | 'ai';
+    assignee_label?: string;
+    due_at?: number | null;
+  }): Promise<{ task: TaskItem }> {
+    return apiFetch('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+  },
+
+  async updateTask(id: string, patch: Partial<TaskItem>): Promise<{ task: TaskItem }> {
+    return apiFetch(`/api/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(patch) });
+  },
+
+  async deleteTask(id: string): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  async assignMessageProject(messageId: string, projectId: string | null): Promise<{ ok: boolean }> {
+    return apiFetch(`/api/messages/${encodeURIComponent(messageId)}/assign-project`, {
+      method: 'POST',
+      body: JSON.stringify({ project_id: projectId }),
+    });
+  },
+
+  async createTaskFromMessage(
+    messageId: string,
+    payload: {
+      project_id?: string | null;
+      title: string;
+      detail?: string;
+      assignee_type?: 'human' | 'ai';
+      assignee_label?: string;
+      due_at?: number | null;
+    }
+  ): Promise<{ task: TaskItem }> {
+    return apiFetch(`/api/messages/${encodeURIComponent(messageId)}/create-task`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

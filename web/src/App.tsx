@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Inbox, LogOut, MessageSquareText, Settings, Sparkles } from 'lucide-react';
+import { FolderKanban, Inbox, LogOut, MessageSquareText, Settings, Sparkles } from 'lucide-react';
 import { client, getServerConfig, saveServerConfig, UnauthorizedError } from './api/client';
 import type {
   Connector,
@@ -7,15 +7,17 @@ import type {
   ImportanceRule,
   InboxTab,
   MessageItem,
+  Project,
   UserMessageStatus,
   UserProfile,
 } from './types';
 import { InboxView } from './components/InboxView';
+import { ProjectsView } from './components/ProjectsView';
 import { ConsultView } from './components/ConsultView';
 import { SettingsView } from './components/SettingsView';
 import { LoginScreen } from './components/LoginScreen';
 
-type NavView = 'inbox' | 'consult' | 'settings';
+type NavView = 'inbox' | 'projects' | 'consult' | 'settings';
 
 export const App: React.FC = () => {
   const [nav, setNav] = useState<NavView>('inbox');
@@ -25,6 +27,7 @@ export const App: React.FC = () => {
   const [liveProviders, setLiveProviders] = useState<Record<string, boolean>>({});
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [messages, setMessages] = useState<MessageItem[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [rules, setRules] = useState<ImportanceRule[]>([]);
   const [threads, setThreads] = useState<ConsultThread[]>([]);
   const [activeThread, setActiveThread] = useState<ConsultThread | null>(null);
@@ -44,10 +47,11 @@ export const App: React.FC = () => {
       setLoadError('');
       const m = await client.getMode();
       setMode(m);
-      const [meRes, connRes, msgRes, ruleRes, threadRes] = await Promise.all([
+      const [meRes, connRes, msgRes, projRes, ruleRes, threadRes] = await Promise.all([
         client.getMe(),
         client.getConnectors(),
         client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined }),
+        client.getProjects(false),
         client.getRules(),
         client.getThreads(),
       ]);
@@ -57,6 +61,7 @@ export const App: React.FC = () => {
       setLiveProviders(meRes.liveProviders || {});
       setConnectors(connRes.connectors);
       setMessages(msgRes.messages);
+      setProjects(projRes.projects);
       setRules(ruleRes.rules);
       setThreads(threadRes.threads);
 
@@ -135,6 +140,7 @@ export const App: React.FC = () => {
 
   const handleCreateThread = async (payload: {
     title?: string;
+    project_id?: string | null;
     referenced_message_ids: string[];
     initial_message: string;
   }) => {
@@ -194,6 +200,11 @@ export const App: React.FC = () => {
             <span>受信箱</span>
             {importantCount > 0 && <span className="nav-count">{importantCount}</span>}
           </button>
+          <button className={`nav-btn ${nav === 'projects' ? 'active' : ''}`} onClick={() => setNav('projects')}>
+            <FolderKanban size={18} />
+            <span>プロジェクト</span>
+            {projects.length > 0 && <span className="nav-count" style={{ background: '#334155', color: '#e2e8f0' }}>{projects.length}</span>}
+          </button>
           <button className={`nav-btn ${nav === 'consult' ? 'active' : ''}`} onClick={() => setNav('consult')}>
             <MessageSquareText size={18} />
             <span>AIに相談</span>
@@ -229,6 +240,7 @@ export const App: React.FC = () => {
           <InboxView
             messages={messages}
             connectors={connectors}
+            projects={projects}
             tab={tab}
             onTabChange={setTab}
             connectorFilter={connectorFilter}
@@ -238,8 +250,32 @@ export const App: React.FC = () => {
             selectedMessage={selectedDetail}
             onSelectMessage={handleSelectMessage}
             onUpdateState={handleUpdateState}
+            onAssignProject={async (mid, pid) => {
+              await client.assignMessageProject(mid, pid);
+              await refreshAll();
+            }}
+            onQuickCreateProject={async (name) => {
+              const { project } = await client.createProject({ name });
+              await refreshAll();
+              return project.id;
+            }}
+            onCreateTaskFromMessage={async (mid, payload) => {
+              await client.createTaskFromMessage(mid, payload);
+              await refreshAll();
+            }}
             onRunAi={handleRunAi}
             runningAiId={runningAiId}
+          />
+        )}
+
+        {nav === 'projects' && (
+          <ProjectsView
+            projects={projects}
+            onRefreshProjects={refreshAll}
+            onOpenMessageInInbox={async (m) => {
+              setNav('inbox');
+              await handleSelectMessage(m);
+            }}
           />
         )}
 
@@ -248,6 +284,7 @@ export const App: React.FC = () => {
             threads={threads}
             activeThread={activeThread}
             allMessages={messages}
+            projects={projects}
             onSelectThread={handleSelectThread}
             onCreateThread={handleCreateThread}
             onSendTurn={handleSendTurn}
@@ -309,13 +346,17 @@ export const App: React.FC = () => {
           <Inbox size={20} />
           <span>受信箱</span>
         </button>
+        <button className={nav === 'projects' ? 'active' : ''} onClick={() => setNav('projects')}>
+          <FolderKanban size={20} />
+          <span>プロジェクト</span>
+        </button>
         <button className={nav === 'consult' ? 'active' : ''} onClick={() => setNav('consult')}>
           <MessageSquareText size={20} />
           <span>AIに相談</span>
         </button>
         <button className={nav === 'settings' ? 'active' : ''} onClick={() => setNav('settings')}>
           <Settings size={20} />
-          <span>連携設定</span>
+          <span>設定</span>
         </button>
       </nav>
     </div>

@@ -1,11 +1,12 @@
 import React from 'react';
 import { AlertTriangle, Clock, Search, Sparkles, Star } from 'lucide-react';
-import type { Connector, InboxTab, MessageItem, UserMessageStatus } from '../types';
+import type { Connector, InboxTab, MessageItem, Project, UserMessageStatus } from '../types';
 import { formatLocalTime, MessageDetail } from './MessageDetail';
 
 interface Props {
   messages: MessageItem[];
   connectors: Connector[];
+  projects: Project[];
   tab: InboxTab;
   onTabChange: (t: InboxTab) => void;
   connectorFilter: string;
@@ -18,6 +19,19 @@ interface Props {
     id: string,
     patch: { status?: UserMessageStatus; snooze_until?: string | null; manual_important?: number | null }
   ) => void;
+  onAssignProject: (messageId: string, projectId: string | null) => Promise<void>;
+  onQuickCreateProject: (name: string) => Promise<string | null>;
+  onCreateTaskFromMessage: (
+    messageId: string,
+    payload: {
+      title: string;
+      detail: string;
+      project_id: string | null;
+      assignee_type: 'human' | 'ai';
+      assignee_label: string;
+      due_at: number | null;
+    }
+  ) => Promise<void>;
   onRunAi: (id: string) => Promise<void>;
   runningAiId: string | null;
 }
@@ -48,6 +62,7 @@ const PROVIDER_SHORT: Record<string, string> = {
 export const InboxView: React.FC<Props> = ({
   messages,
   connectors,
+  projects,
   tab,
   onTabChange,
   connectorFilter,
@@ -57,6 +72,9 @@ export const InboxView: React.FC<Props> = ({
   selectedMessage,
   onSelectMessage,
   onUpdateState,
+  onAssignProject,
+  onQuickCreateProject,
+  onCreateTaskFromMessage,
   onRunAi,
   runningAiId,
 }) => {
@@ -192,8 +210,12 @@ export const InboxView: React.FC<Props> = ({
         {selectedMessage ? (
           <MessageDetail
             message={selectedMessage}
+            projects={projects}
             onBack={() => onSelectMessage(null)}
             onUpdateState={(patch) => onUpdateState(selectedMessage.id, patch)}
+            onAssignProject={(pid) => onAssignProject(selectedMessage.id, pid)}
+            onQuickCreateProject={onQuickCreateProject}
+            onCreateTaskFromMessage={(payload) => onCreateTaskFromMessage(selectedMessage.id, payload)}
             onRunAi={() => onRunAi(selectedMessage.id)}
             runningAi={runningAiId === selectedMessage.id}
           />

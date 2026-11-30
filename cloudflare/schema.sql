@@ -154,3 +154,32 @@ CREATE TABLE IF NOT EXISTS notification_schedules (
   status TEXT NOT NULL DEFAULT 'pending',
   error_code TEXT
 );
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  color TEXT NOT NULL DEFAULT '#4f46e5',
+  icon TEXT NOT NULL DEFAULT 'folder',
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  project_id TEXT,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  assignee_type TEXT NOT NULL DEFAULT 'human',
+  assignee_label TEXT NOT NULL DEFAULT '自分',
+  due_at INTEGER,
+  status TEXT NOT NULL DEFAULT 'todo',
+  approval_status TEXT NOT NULL DEFAULT 'approved',
+  source_message_id TEXT,
+  created_by TEXT NOT NULL DEFAULT 'user',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);

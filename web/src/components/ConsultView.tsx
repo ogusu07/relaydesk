@@ -1,14 +1,20 @@
 import React, { useState } from 'react';
 import { Bot, CheckSquare, Plus, Send, Sparkles } from 'lucide-react';
-import type { ConsultThread, MessageItem } from '../types';
+import type { ConsultThread, MessageItem, Project } from '../types';
 import { formatLocalTime } from './MessageDetail';
 
 interface Props {
   threads: ConsultThread[];
   activeThread: ConsultThread | null;
   allMessages: MessageItem[];
+  projects: Project[];
   onSelectThread: (id: string) => void;
-  onCreateThread: (payload: { title?: string; referenced_message_ids: string[]; initial_message: string }) => Promise<void>;
+  onCreateThread: (payload: {
+    title?: string;
+    project_id?: string | null;
+    referenced_message_ids: string[];
+    initial_message: string;
+  }) => Promise<void>;
   onSendTurn: (threadId: string, content: string) => Promise<void>;
   busy: boolean;
 }
@@ -17,6 +23,7 @@ export const ConsultView: React.FC<Props> = ({
   threads,
   activeThread,
   allMessages,
+  projects,
   onSelectThread,
   onCreateThread,
   onSendTurn,
@@ -24,6 +31,7 @@ export const ConsultView: React.FC<Props> = ({
 }) => {
   const [creating, setCreating] = useState(false);
   const [newPrompt, setNewPrompt] = useState('');
+  const [selectedProjectId, setSelectedProjectId] = useState('');
   const [selectedRefIds, setSelectedRefIds] = useState<string[]>([]);
   const [replyText, setReplyText] = useState('');
 
@@ -37,10 +45,12 @@ export const ConsultView: React.FC<Props> = ({
     e.preventDefault();
     if (!newPrompt.trim()) return;
     await onCreateThread({
+      project_id: selectedProjectId || null,
       referenced_message_ids: selectedRefIds,
       initial_message: newPrompt.trim(),
     });
     setNewPrompt('');
+    setSelectedProjectId('');
     setSelectedRefIds([]);
     setCreating(false);
   };
@@ -97,10 +107,28 @@ export const ConsultView: React.FC<Props> = ({
               例：「この文章からイベント準備の担当と期限を整理して」のように依頼できます。必要に応じて受信箱から参照する連絡を選べます（AI送信許可済みの連絡のみ選択可）。
             </p>
 
+            <div className="login-field">
+              <label className="section-label">紐づけるプロジェクト（任意）</label>
+              <select
+                className="select"
+                value={selectedProjectId}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+              >
+                <option value="">指定なし（未分類）</option>
+                {projects
+                  .filter((p) => p.status === 'active')
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+              </select>
+            </div>
+
             <textarea
               className="textarea"
               rows={4}
-              placeholder="依頼内容を入力してください（モデル選択は自動で行われます）…"
+              placeholder="依頼内容を入力してください（例：金曜までに会場候補を3つ出してほしい。担当と期限を整理して）…"
               value={newPrompt}
               onChange={(e) => setNewPrompt(e.target.value)}
               required
