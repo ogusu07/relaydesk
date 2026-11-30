@@ -84,7 +84,8 @@ export const SettingsView: React.FC<Props> = ({
   const handleSaveServer = async (e: React.FormEvent) => {
     e.preventDefault();
     setConnFeedback('接続確認中…');
-    if (!serverUrl.trim()) {
+    const isGitHubPages = window.location.hostname.endsWith('github.io');
+    if (!serverUrl.trim() && isGitHubPages) {
       saveServerConfig({ serverUrl: '', apiToken: '' });
       setConnFeedback('デモモードに戻しました');
       await onServerConfigChanged();
@@ -196,18 +197,17 @@ export const SettingsView: React.FC<Props> = ({
         <p className="small muted">
           デプロイした RelayDesk サーバーのURLとAPIトークンを設定すると、このPWAからそのまま実データ同期・実AI・Gmail連携・Web Pushを利用できます（空欄で保存するとデモモードへ戻ります）。
         </p>
-        <form className="rule-form" onSubmit={handleSaveServer}>
+        <form className="server-form" onSubmit={handleSaveServer}>
           <input
             className="input"
-            style={{ gridColumn: 'span 2' }}
-            placeholder="https://your-relaydesk-server.onrender.com"
+            placeholder="サーバーURL（同一ドメインなら空欄でOK）"
             value={serverUrl}
             onChange={(e) => setServerUrl(e.target.value)}
           />
           <input
             className="input"
             type="password"
-            placeholder="DEMO_API_TOKEN"
+            placeholder="APIトークン (rdk_...)"
             value={apiToken}
             onChange={(e) => setApiToken(e.target.value)}
           />
@@ -234,16 +234,16 @@ export const SettingsView: React.FC<Props> = ({
           </div>
         )}
         {mode === 'live' && (
-          <div className="row-gap tiny muted">
-            <span>実APIキー状態:</span>
+          <div className="row-gap tiny muted" style={{ flexWrap: 'wrap' }}>
+            <span>稼働中の実AI:</span>
+            <span className={`badge ${liveProviders.cloudflare ? 'badge-ok' : 'badge-neutral'}`}>
+              Cloudflare Workers AI {liveProviders.cloudflare ? '稼働中' : '未設定'}
+            </span>
             <span className={`badge ${liveProviders.openai ? 'badge-ok' : 'badge-neutral'}`}>
-              OpenAI {liveProviders.openai ? '実API' : 'デモ'}
+              OpenAI {liveProviders.openai ? '実API' : '未設定'}
             </span>
             <span className={`badge ${liveProviders.gemini ? 'badge-ok' : 'badge-neutral'}`}>
-              Gemini {liveProviders.gemini ? '実API' : 'デモ'}
-            </span>
-            <span className={`badge ${liveProviders.claude ? 'badge-ok' : 'badge-neutral'}`}>
-              Claude {liveProviders.claude ? '実API' : '未設定'}
+              Gemini {liveProviders.gemini ? '実API' : '未設定'}
             </span>
           </div>
         )}

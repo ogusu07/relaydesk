@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Inbox, MessageSquareText, Settings, Sparkles } from 'lucide-react';
-import { client } from './api/client';
+import { Inbox, LogOut, MessageSquareText, Settings, Sparkles } from 'lucide-react';
+import { client, getServerConfig, saveServerConfig, UnauthorizedError } from './api/client';
 import type {
   Connector,
   ConsultThread,
@@ -13,6 +13,7 @@ import type {
 import { InboxView } from './components/InboxView';
 import { ConsultView } from './components/ConsultView';
 import { SettingsView } from './components/SettingsView';
+import { LoginScreen } from './components/LoginScreen';
 
 type NavView = 'inbox' | 'consult' | 'settings';
 
@@ -35,43 +36,55 @@ export const App: React.FC = () => {
   const [selectedDetail, setSelectedDetail] = useState<MessageItem | null>(null);
   const [runningAiId, setRunningAiId] = useState<string | null>(null);
   const [consultBusy, setConsultBusy] = useState(false);
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const [loadError, setLoadError] = useState('');
 
   const refreshAll = useCallback(async () => {
-    const m = await client.getMode();
-    setMode(m);
-    const [meRes, connRes, msgRes, ruleRes, threadRes] = await Promise.all([
-      client.getMe(),
-      client.getConnectors(),
-      client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined }),
-      client.getRules(),
-      client.getThreads(),
-    ]);
-    setUser(meRes.user);
-    setVapidPublicKey(meRes.vapidPublicKey || '');
-    setLiveProviders(meRes.liveProviders || {});
-    setConnectors(connRes.connectors);
-    setMessages(msgRes.messages);
-    setRules(ruleRes.rules);
-    setThreads(threadRes.threads);
+    try {
+      setLoadError('');
+      const m = await client.getMode();
+      setMode(m);
+      const [meRes, connRes, msgRes, ruleRes, threadRes] = await Promise.all([
+        client.getMe(),
+        client.getConnectors(),
+        client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined }),
+        client.getRules(),
+        client.getThreads(),
+      ]);
+      setNeedsLogin(false);
+      setUser(meRes.user);
+      setVapidPublicKey(meRes.vapidPublicKey || '');
+      setLiveProviders(meRes.liveProviders || {});
+      setConnectors(connRes.connectors);
+      setMessages(msgRes.messages);
+      setRules(ruleRes.rules);
+      setThreads(threadRes.threads);
 
-    if (selectedId) {
-      try {
-        const d = await client.getMessage(selectedId);
-        setSelectedDetail(d.message);
-      } catch {
-        setSelectedDetail(null);
+      if (selectedId) {
+        try {
+          const d = await client.getMessage(selectedId);
+          setSelectedDetail(d.message);
+        } catch {
+          setSelectedDetail(null);
+        }
       }
-    }
-    if (activeThread) {
-      try {
-        const td = await client.getThread(activeThread.id);
+      if (activeThread) {
+        try {
+          const td = await client.getThread(activeThread.id);
+          setActiveThread(td.thread);
+        } catch {
+          // ignore
+        }
+      } else if (threadRes.threads.length > 0) {
+        const td = await client.getThread(threadRes.threads[0].id);
         setActiveThread(td.thread);
-      } catch {
-        // ignore
       }
-    } else if (threadRes.threads.length > 0) {
-      const td = await client.getThread(threadRes.threads[0].id);
-      setActiveThread(td.thread);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setNeedsLogin(true);
+      } else {
+        setLoadError(`読み込みエラー: ${(err as Error).message}`);
+      }
     }
   }, [tab, connectorFilter, searchQuery, selectedId, activeThread?.id]);
 
@@ -152,6 +165,16 @@ export const App: React.FC = () => {
 
   const importantCount = messages.filter((m) => m.effective_important && m.user_status !== 'done').length;
 
+  const handleLogout = () => {
+    const cfg = getServerConfig();
+    saveServerConfig({ serverUrl: cfg.serverUrl, apiToken: '' });
+    setNeedsLogin(true);
+  };
+
+  if (needsLogin) {
+    return <LoginScreen onAuthenticated={refreshAll} />;
+  }
+
   return (
     <div className="app-shell">
       <aside className="side-nav">
@@ -184,6 +207,11 @@ export const App: React.FC = () => {
         <div className="side-footer tiny muted">
           <div>Windows 11 & iPhone PWA</div>
           <div>返信は元アプリから本人が実行</div>
+          {mode === 'live' && (
+            <button className="btn btn-ghost btn-sm" style={{ marginTop: 8, color: '#94a3b8', paddingLeft: 0 }} onClick={handleLogout}>
+              <LogOut size={13} /> ログアウト
+            </button>
+          )}
         </div>
       </aside>
 
@@ -195,6 +223,7 @@ export const App: React.FC = () => {
           </div>
           <span className="badge badge-neutral">{mode === 'live' ? 'Live' : 'Demo'}</span>
         </header>
+        {loadError && <div className="status-alert-bar small">{loadError}</div>}
 
         {nav === 'inbox' && (
           <InboxView

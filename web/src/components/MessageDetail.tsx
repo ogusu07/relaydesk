@@ -49,7 +49,7 @@ export function formatLocalTime(iso: string | null | undefined): string {
 
 export const MessageDetail: React.FC<Props> = ({ message, onBack, onUpdateState, onRunAi, runningAi }) => {
   const [showSnooze, setShowSnooze] = useState(false);
-  const [showTrace, setShowTrace] = useState(false);
+  const [showTrace, setShowTrace] = useState(true);
   const [copied, setCopied] = useState(false);
   const [sourceHintOpen, setSourceHintOpen] = useState(false);
 

@@ -95,6 +95,13 @@ async function detectMode(): Promise<'live' | 'demo'> {
   return mode;
 }
 
+export class UnauthorizedError extends Error {
+  constructor() {
+    super('unauthorized');
+    this.name = 'UnauthorizedError';
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const cfg = getServerConfig();
   const headers: Record<string, string> = {
@@ -105,6 +112,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     headers.Authorization = `Bearer ${cfg.apiToken}`;
   }
   const res = await fetch(buildApiUrl(path), { ...init, headers });
+  if (res.status === 401) throw new UnauthorizedError();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as T;
 }
@@ -116,13 +124,13 @@ export const client = {
 
   async testServerConnection(cfg: ServerConnectionConfig): Promise<{ ok: boolean; error?: string }> {
     const base = cfg.serverUrl.trim().replace(/\/+$/, '');
-    if (!base) return { ok: false, error: 'サーバーURLを入力してください' };
+    const prefix = base || '';
     try {
-      const res = await fetch(`${base}/api/health`);
+      const res = await fetch(`${prefix}/api/health`);
       if (!res.ok) return { ok: false, error: `HTTP ${res.status}` };
       const headers: Record<string, string> = {};
       if (cfg.apiToken.trim()) headers.Authorization = `Bearer ${cfg.apiToken.trim()}`;
-      const meRes = await fetch(`${base}/api/me`, { headers });
+      const meRes = await fetch(`${prefix}/api/me`, { headers });
       if (meRes.status === 401) return { ok: false, error: '認証トークンが一致しません (401)' };
       if (!meRes.ok) return { ok: false, error: `APIエラー (${meRes.status})` };
       return { ok: true };
