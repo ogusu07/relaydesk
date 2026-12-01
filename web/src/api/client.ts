@@ -4,6 +4,7 @@ import type {
   Connector,
   ConsultThread,
   ImportanceRule,
+  MessageCounts,
   MessageItem,
   Project,
   TaskItem,
@@ -176,10 +177,21 @@ export const client = {
     q?: string;
     limit?: number;
     offset?: number;
-  }): Promise<{ messages: MessageItem[]; total_count?: number; limit?: number; offset?: number }> {
+  }): Promise<{ messages: MessageItem[]; total_count?: number; counts?: MessageCounts; limit?: number; offset?: number }> {
     if ((await detectMode()) === 'demo') {
       const res = demoStore.getMessages(params);
-      return { messages: res.messages, total_count: res.messages.length };
+      const baseAll = demoStore.getMessages({ connectorId: params.connectorId, q: params.q }).messages;
+      return {
+        messages: res.messages,
+        total_count: res.messages.length,
+        counts: {
+          all: baseAll.length,
+          important: baseAll.filter((m) => m.effective_important && m.user_status !== 'done').length,
+          action_required: baseAll.filter((m) => m.user_status === 'action_required').length,
+          snoozed: baseAll.filter((m) => m.user_status === 'snoozed').length,
+          done: baseAll.filter((m) => m.user_status === 'done').length,
+        },
+      };
     }
     const sp = new URLSearchParams();
     if (params.tab) sp.set('tab', params.tab);

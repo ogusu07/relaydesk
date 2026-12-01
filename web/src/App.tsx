@@ -6,6 +6,7 @@ import type {
   ConsultThread,
   ImportanceRule,
   InboxTab,
+  MessageCounts,
   MessageItem,
   Project,
   UserMessageStatus,
@@ -29,6 +30,14 @@ export const App: React.FC = () => {
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [totalMessageCount, setTotalMessageCount] = useState(0);
+  const [messageCounts, setMessageCounts] = useState<MessageCounts>({
+    all: 0,
+    important: 0,
+    action_required: 0,
+    snoozed: 0,
+    done: 0,
+  });
+  const [listLoading, setListLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [rules, setRules] = useState<ImportanceRule[]>([]);
@@ -40,6 +49,8 @@ export const App: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<MessageItem | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [runningAiId, setRunningAiId] = useState<string | null>(null);
   const [consultBusy, setConsultBusy] = useState(false);
   const [needsLogin, setNeedsLogin] = useState(false);
@@ -47,6 +58,10 @@ export const App: React.FC = () => {
   const loadedCountRef = React.useRef(50);
   const selectedIdRef = React.useRef<string | null>(null);
   const activeThreadIdRef = React.useRef<string | null>(null);
+  const listSeqRef = React.useRef(0);
+  const detailSeqRef = React.useRef(0);
+  const initializedRef = React.useRef(false);
+  const filterRef = React.useRef({ tab: 'all' as InboxTab, connectorFilter: '', searchQuery: '' });
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -56,45 +71,153 @@ export const App: React.FC = () => {
     activeThreadIdRef.current = activeThread?.id ?? null;
   }, [activeThread?.id]);
 
-  // 絞り込み・タブ変更時は先頭50件へリセット
   useEffect(() => {
-    loadedCountRef.current = 50;
+    filterRef.current = { tab, connectorFilter, searchQuery };
   }, [tab, connectorFilter, searchQuery]);
 
+  const clearSelection = useCallback(() => {
+    detailSeqRef.current += 1;
+    selectedIdRef.current = null;
+    setSelectedId(null);
+    setSelectedDetail(null);
+    setDetailLoading(false);
+    setDetailError(null);
+  }, []);
+
+  const loadMessageDetail = useCallback(async (id: string) => {
+    const seq = ++detailSeqRef.current;
+    selectedIdRef.current = id;
+    setSelectedId(id);
+    setSelectedDetail(null);
+    setDetailError(null);
+    setDetailLoading(true);
+    try {
+      const res = await client.getMessage(id);
+      if (seq !== detailSeqRef.current) return;
+      setSelectedDetail(res.message);
+      setDetailLoading(false);
+    } catch (err) {
+      if (seq !== detailSeqRef.current) return;
+      if (err instanceof UnauthorizedError) {
+        setNeedsLogin(true);
+        setDetailLoading(false);
+        return;
+      }
+      setSelectedDetail(null);
+      setDetailLoading(false);
+      setDetailError('メッセージ詳細の読み込みに失敗しました。再試行してください。');
+    }
+  }, []);
+
+  const reconcileSelection = useCallback(
+    (nextMessages: MessageItem[], refreshExistingDetail: boolean) => {
+      const curId = selectedIdRef.current;
+      if (nextMessages.length === 0) {
+        clearSelection();
+        return;
+      }
+      const stillVisible = curId ? nextMessages.some((m) => m.id === curId) : false;
+      if (stillVisible && curId) {
+        if (refreshExistingDetail) {
+          void loadMessageDetail(curId);
+        }
+        return;
+      }
+      if (window.innerWidth >= 960) {
+        void loadMessageDetail(nextMessages[0].id);
+      } else {
+        clearSelection();
+      }
+    },
+    [clearSelection, loadMessageDetail]
+  );
+
+  const applyMessageListResponse = useCallback(
+    (
+      msgRes: { messages: MessageItem[]; total_count?: number; counts?: MessageCounts },
+      refreshExistingDetail: boolean
+    ) => {
+      setMessages(msgRes.messages);
+      setTotalMessageCount(msgRes.total_count ?? msgRes.messages.length);
+      if (msgRes.counts) {
+        setMessageCounts(msgRes.counts);
+      } else {
+        setMessageCounts((prev) => ({
+          ...prev,
+          all: msgRes.total_count ?? msgRes.messages.length,
+          important: msgRes.messages.filter((m) => m.effective_important && m.user_status !== 'done').length,
+          action_required: msgRes.messages.filter((m) => m.user_status === 'action_required').length,
+        }));
+      }
+      reconcileSelection(msgRes.messages, refreshExistingDetail);
+    },
+    [reconcileSelection]
+  );
+
+  const fetchMessagesOnly = useCallback(
+    async (opts?: { resetLimit?: boolean; refreshDetail?: boolean }) => {
+      const seq = ++listSeqRef.current;
+      if (opts?.resetLimit) {
+        loadedCountRef.current = 50;
+      }
+      const { tab: curTab, connectorFilter: curConn, searchQuery: curQ } = filterRef.current;
+      const fetchLimit = Math.min(200, Math.max(50, loadedCountRef.current));
+      setListLoading(true);
+      try {
+        setLoadError('');
+        const msgRes = await client.getMessages({
+          tab: curTab,
+          connectorId: curConn || undefined,
+          q: curQ || undefined,
+          limit: fetchLimit,
+          offset: 0,
+        });
+        if (seq !== listSeqRef.current) return;
+        applyMessageListResponse(msgRes, Boolean(opts?.refreshDetail));
+      } catch (err) {
+        if (seq !== listSeqRef.current) return;
+        if (err instanceof UnauthorizedError) {
+          setNeedsLogin(true);
+        } else {
+          setLoadError(`読み込みエラー: ${(err as Error).message}`);
+        }
+      } finally {
+        if (seq === listSeqRef.current) {
+          setListLoading(false);
+        }
+      }
+    },
+    [applyMessageListResponse]
+  );
+
   const refreshAll = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     try {
       setLoadError('');
       const m = await client.getMode();
       setMode(m);
+      const { tab: curTab, connectorFilter: curConn, searchQuery: curQ } = filterRef.current;
       const fetchLimit = Math.min(200, Math.max(50, loadedCountRef.current));
       const [meRes, connRes, msgRes, projRes, ruleRes, threadRes] = await Promise.all([
         client.getMe(),
         client.getConnectors(),
-        client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined, limit: fetchLimit, offset: 0 }),
+        client.getMessages({ tab: curTab, connectorId: curConn || undefined, q: curQ || undefined, limit: fetchLimit, offset: 0 }),
         client.getProjects(false),
         client.getRules(),
         client.getThreads(),
       ]);
+      if (seq !== listSeqRef.current) return;
       setNeedsLogin(false);
       setUser(meRes.user);
       setVapidPublicKey(meRes.vapidPublicKey || '');
       setLiveProviders(meRes.liveProviders || {});
       setConnectors(connRes.connectors);
-      setMessages(msgRes.messages);
-      setTotalMessageCount(msgRes.total_count ?? msgRes.messages.length);
       setProjects(projRes.projects);
       setRules(ruleRes.rules);
       setThreads(threadRes.threads);
+      applyMessageListResponse(msgRes, true);
+      initializedRef.current = true;
 
-      const curSelectedId = selectedIdRef.current;
-      if (curSelectedId) {
-        try {
-          const d = await client.getMessage(curSelectedId);
-          setSelectedDetail(d.message);
-        } catch {
-          setSelectedDetail(null);
-        }
-      }
       const curThreadId = activeThreadIdRef.current;
       if (curThreadId) {
         try {
@@ -108,6 +231,7 @@ export const App: React.FC = () => {
         setActiveThread(td.thread);
       }
     } catch (err) {
+      if (seq !== listSeqRef.current) return;
       if (err instanceof UnauthorizedError) {
         setNeedsLogin(true);
       } else {
@@ -116,20 +240,21 @@ export const App: React.FC = () => {
     } finally {
       setAuthChecking(false);
     }
-  }, [tab, connectorFilter, searchQuery]);
+  }, [applyMessageListResponse]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
 
+  // タブ・連絡元・検索条件が変わったときは一覧のみ高速かつ順序保証付きで再取得
   useEffect(() => {
-    // 初期ロード時にデスクトップ幅なら先頭連絡を選択
-    if (window.innerWidth >= 960 && !selectedId && messages.length > 0) {
-      handleSelectMessage(messages[0]);
-    }
-  }, [messages.length]);
+    if (!initializedRef.current) return;
+    filterRef.current = { tab, connectorFilter, searchQuery };
+    void fetchMessagesOnly({ resetLimit: true, refreshDetail: false });
+  }, [tab, connectorFilter, searchQuery, fetchMessagesOnly]);
 
   const handleLoadMoreMessages = async () => {
+    const seq = ++listSeqRef.current;
     setLoadingMore(true);
     try {
       const res = await client.getMessages({
@@ -139,6 +264,7 @@ export const App: React.FC = () => {
         limit: 50,
         offset: messages.length,
       });
+      if (seq !== listSeqRef.current) return;
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
         const merged = [...prev, ...res.messages.filter((m) => !seen.has(m.id))];
@@ -146,20 +272,20 @@ export const App: React.FC = () => {
         return merged;
       });
       setTotalMessageCount(res.total_count ?? messages.length + res.messages.length);
+      if (res.counts) setMessageCounts(res.counts);
     } finally {
-      setLoadingMore(false);
+      if (seq === listSeqRef.current) {
+        setLoadingMore(false);
+      }
     }
   };
 
   const handleSelectMessage = async (m: MessageItem | null) => {
     if (!m) {
-      setSelectedId(null);
-      setSelectedDetail(null);
+      clearSelection();
       return;
     }
-    setSelectedId(m.id);
-    const res = await client.getMessage(m.id);
-    setSelectedDetail(res.message);
+    await loadMessageDetail(m.id);
   };
 
   const handleUpdateState = async (
@@ -216,7 +342,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const importantCount = messages.filter((m) => m.effective_important && m.user_status !== 'done').length;
+  const importantCount = messageCounts.important;
 
   const handleLogout = () => {
     const cfg = getServerConfig();
@@ -320,6 +446,8 @@ export const App: React.FC = () => {
           <InboxView
             messages={messages}
             totalCount={totalMessageCount}
+            messageCounts={messageCounts}
+            listLoading={listLoading}
             loadingMore={loadingMore}
             onLoadMore={handleLoadMoreMessages}
             connectors={connectors}
@@ -330,7 +458,13 @@ export const App: React.FC = () => {
             onConnectorFilterChange={setConnectorFilter}
             searchQuery={searchQuery}
             onSearchChange={setSearchQuery}
+            selectedId={selectedId}
             selectedMessage={selectedDetail}
+            detailLoading={detailLoading}
+            detailError={detailError}
+            onRetryDetail={() => {
+              if (selectedIdRef.current) void loadMessageDetail(selectedIdRef.current);
+            }}
             onSelectMessage={handleSelectMessage}
             onUpdateState={handleUpdateState}
             onAssignProject={async (mid, pid) => {

@@ -535,19 +535,27 @@ export default {
       const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)));
       const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
 
-      const where = ['m.user_id = ?'];
-      const binds = [OWNER_ID];
+      const baseWhere = ['m.user_id = ?'];
+      const baseBinds = [OWNER_ID];
 
       if (connectorId) {
-        where.push('m.connector_id = ?');
-        binds.push(connectorId);
+        baseWhere.push('m.connector_id = ?');
+        baseBinds.push(connectorId);
       }
       if (projectId) {
-        where.push('m.project_id = ?');
-        binds.push(projectId);
+        baseWhere.push('m.project_id = ?');
+        baseBinds.push(projectId);
       }
+      if (q) {
+        const like = `%${q.toLowerCase()}%`;
+        baseWhere.push('(LOWER(m.sender_name) LIKE ? OR LOWER(m.conversation_name) LIKE ? OR LOWER(m.body) LIKE ?)');
+        baseBinds.push(like, like, like);
+      }
+
+      const where = [...baseWhere];
+      const binds = [...baseBinds];
       if (tab === 'important') {
-        where.push('(s.manual_important = 1 OR (s.manual_important IS NULL AND (s.rule_important = 1 OR s.ai_important = 1)))');
+        where.push('(s.manual_important = 1 OR (s.manual_important IS NULL AND (s.rule_important = 1 OR s.ai_important = 1))) AND s.status != \'done\'');
       } else if (tab === 'action_required') {
         where.push(`s.status = 'action_required'`);
       } else if (tab === 'snoozed') {
@@ -555,18 +563,27 @@ export default {
       } else if (tab === 'done') {
         where.push(`s.status = 'done'`);
       }
-      if (q) {
-        const like = `%${q.toLowerCase()}%`;
-        where.push('(LOWER(m.sender_name) LIKE ? OR LOWER(m.conversation_name) LIKE ? OR LOWER(m.body) LIKE ?)');
-        binds.push(like, like, like);
-      }
 
+      const baseWhereSql = baseWhere.join(' AND ');
       const whereSql = where.join(' AND ');
-      const countRow = await env.DB.prepare(
-        `SELECT COUNT(*) as total FROM messages m JOIN message_states s ON s.message_id = m.id WHERE ${whereSql}`
-      )
-        .bind(...binds)
-        .first();
+      const [countRow, summaryRow] = await Promise.all([
+        env.DB.prepare(
+          `SELECT COUNT(*) as total FROM messages m JOIN message_states s ON s.message_id = m.id WHERE ${whereSql}`
+        )
+          .bind(...binds)
+          .first(),
+        env.DB.prepare(
+          `SELECT
+             COUNT(*) as all_count,
+             SUM(CASE WHEN (s.manual_important = 1 OR (s.manual_important IS NULL AND (s.rule_important = 1 OR s.ai_important = 1))) AND s.status != 'done' THEN 1 ELSE 0 END) as important_count,
+             SUM(CASE WHEN s.status = 'action_required' THEN 1 ELSE 0 END) as action_required_count,
+             SUM(CASE WHEN s.status = 'snoozed' THEN 1 ELSE 0 END) as snoozed_count,
+             SUM(CASE WHEN s.status = 'done' THEN 1 ELSE 0 END) as done_count
+           FROM messages m JOIN message_states s ON s.message_id = m.id WHERE ${baseWhereSql}`
+        )
+          .bind(...baseBinds)
+          .first(),
+      ]);
 
       const { results: rows } = await env.DB.prepare(
         `SELECT m.*, c.provider, c.account_label, c.ai_enabled, c.status as connector_status,
@@ -601,7 +618,19 @@ export default {
         });
       }
 
-      return json({ messages: list, total_count: Number(countRow?.total || 0), limit, offset });
+      return json({
+        messages: list,
+        total_count: Number(countRow?.total || 0),
+        counts: {
+          all: Number(summaryRow?.all_count || 0),
+          important: Number(summaryRow?.important_count || 0),
+          action_required: Number(summaryRow?.action_required_count || 0),
+          snoozed: Number(summaryRow?.snoozed_count || 0),
+          done: Number(summaryRow?.done_count || 0),
+        },
+        limit,
+        offset,
+      });
     }
 
     // /api/messages/:id

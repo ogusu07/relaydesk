@@ -1025,3 +1025,31 @@ test('B04: Gemini/Claude に30,000文字入力しても送信長6000文字上限
     globalThis.fetch = origFetch;
   }
 });
+
+test('P0-1: tab=action_required が0件でも counts.all / counts.important は母数を維持し、tab=all で全件が戻る', async () => {
+  const { sqliteDb, req } = createWorkerEnv();
+  await req('/api/me');
+  const now = new Date().toISOString();
+  sqliteDb.prepare(
+    `INSERT INTO messages (id, user_id, connector_id, dedup_key, sender_name, conversation_name, body, capture_scope, occurred_at, ingested_at, content_version)
+     VALUES ('p0-m1', 'user-owner', 'conn-gmail-main', 'p0-k1', 'Alice', '重要件名', '本文1', 'full_body', ?, ?, 1),
+            ('p0-m2', 'user-owner', 'conn-gmail-main', 'p0-k2', 'Bob', '通常件名', '本文2', 'full_body', ?, ?, 1)`
+  ).run(now, now, now, now);
+  sqliteDb.prepare(
+    `INSERT INTO message_states (message_id, user_id, status, manual_important, version, updated_at)
+     VALUES ('p0-m1', 'user-owner', 'inbox', 1, 1, ?),
+            ('p0-m2', 'user-owner', 'inbox', 0, 1, ?)`
+  ).run(now, now);
+
+  const act = await (await req('/api/messages?tab=action_required')).json();
+  assert.equal(act.messages.length, 0);
+  assert.equal(act.total_count, 0);
+  assert.equal(act.counts.all, 2);
+  assert.equal(act.counts.important, 1);
+  assert.equal(act.counts.action_required, 0);
+
+  const all = await (await req('/api/messages?tab=all')).json();
+  assert.equal(all.messages.length, 2);
+  assert.equal(all.total_count, 2);
+  assert.equal(all.counts.all, 2);
+});

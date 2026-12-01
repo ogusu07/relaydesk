@@ -3,6 +3,14 @@ export type ConnectorStatus = 'running' | 'delayed' | 'stopped' | 'reconnect_req
 export type UserMessageStatus = 'inbox' | 'action_required' | 'snoozed' | 'done';
 export type InboxTab = 'all' | 'important' | 'action_required' | 'snoozed' | 'done';
 
+export interface MessageCounts {
+  all: number;
+  important: number;
+  action_required: number;
+  snoozed: number;
+  done: number;
+}
+
 export interface Connector {
   id: string;
   provider: ProviderType;

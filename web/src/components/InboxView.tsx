@@ -1,11 +1,13 @@
 import React from 'react';
-import { AlertTriangle, Clock, Search, Sparkles, Star } from 'lucide-react';
-import type { Connector, InboxTab, MessageItem, Project, UserMessageStatus } from '../types';
+import { AlertTriangle, ArrowLeft, Clock, RefreshCw, Search, Sparkles, Star } from 'lucide-react';
+import type { Connector, InboxTab, MessageCounts, MessageItem, Project, UserMessageStatus } from '../types';
 import { formatLocalTime, MessageDetail } from './MessageDetail';
 
 interface Props {
   messages: MessageItem[];
   totalCount?: number;
+  messageCounts: MessageCounts;
+  listLoading?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
   connectors: Connector[];
@@ -16,7 +18,11 @@ interface Props {
   onConnectorFilterChange: (id: string) => void;
   searchQuery: string;
   onSearchChange: (q: string) => void;
+  selectedId: string | null;
   selectedMessage: MessageItem | null;
+  detailLoading?: boolean;
+  detailError?: string | null;
+  onRetryDetail?: () => void;
   onSelectMessage: (m: MessageItem | null) => void;
   onUpdateState: (
     id: string,
@@ -65,6 +71,8 @@ const PROVIDER_SHORT: Record<string, string> = {
 export const InboxView: React.FC<Props> = ({
   messages,
   totalCount,
+  messageCounts,
+  listLoading,
   loadingMore,
   onLoadMore,
   connectors,
@@ -75,7 +83,11 @@ export const InboxView: React.FC<Props> = ({
   onConnectorFilterChange,
   searchQuery,
   onSearchChange,
+  selectedId,
   selectedMessage,
+  detailLoading,
+  detailError,
+  onRetryDetail,
   onSelectMessage,
   onUpdateState,
   onAssignProject,
@@ -86,23 +98,23 @@ export const InboxView: React.FC<Props> = ({
 }) => {
   const stoppedConns = connectors.filter((c) => c.status === 'stopped' || c.status === 'delayed' || c.status === 'reconnect_required');
   const gapConns = connectors.filter((c) => c.gap_start_at && c.gap_end_at && c.status === 'running');
-  const importantNow = messages.filter((m) => m.effective_important && m.user_status !== 'done').length;
-  const actionNow = messages.filter((m) => m.user_status === 'action_required').length;
+  const activeTabLabel = TABS.find((t) => t.id === tab)?.label || 'すべて';
+  const filteredTotal = totalCount ?? messages.length;
 
   return (
-    <div className={`inbox-layout ${selectedMessage ? 'has-selection' : ''}`}>
+    <div className={`inbox-layout ${selectedId ? 'has-selection' : ''}`}>
       <div className="list-pane">
         <div className="kpi-strip">
           <div className="kpi-tile">
-            <span className="kpi-value">{importantNow}</span>
+            <span className="kpi-value">{messageCounts.important}</span>
             <span className="kpi-label">重要</span>
           </div>
           <div className="kpi-tile">
-            <span className="kpi-value">{actionNow}</span>
+            <span className="kpi-value">{messageCounts.action_required}</span>
             <span className="kpi-label">要対応</span>
           </div>
           <div className="kpi-tile">
-            <span className="kpi-value">{totalCount ?? messages.length}</span>
+            <span className="kpi-value">{messageCounts.all}</span>
             <span className="kpi-label">総連絡</span>
           </div>
         </div>
@@ -177,13 +189,22 @@ export const InboxView: React.FC<Props> = ({
         </div>
 
         <div className="message-list">
-          {messages.length === 0 ? (
+          {tab !== 'all' && (
+            <div className="tiny muted" style={{ padding: '2px 4px 6px' }}>
+              全 {messageCounts.all} 件中の「{activeTabLabel}」 {filteredTotal} 件
+            </div>
+          )}
+          {listLoading && messages.length === 0 ? (
+            <div className="empty-state">
+              <p className="muted">連絡を読み込み中…</p>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="empty-state">
               <p className="muted">該当する連絡はありません</p>
             </div>
           ) : (
             messages.map((m) => {
-              const isSelected = selectedMessage?.id === m.id;
+              const isSelected = selectedId === m.id;
               const aiSummary =
                 m.latest_ai_job?.summary?.organize?.summary ||
                 m.latest_ai_job?.summary?.triage?.one_line_summary ||
@@ -252,7 +273,36 @@ export const InboxView: React.FC<Props> = ({
       </div>
 
       <div className="detail-wrapper">
-        {selectedMessage ? (
+        {selectedId && detailLoading ? (
+          <div className="detail-pane">
+            <div className="detail-header">
+              <button className="btn btn-ghost btn-sm mobile-only" onClick={() => onSelectMessage(null)}>
+                <ArrowLeft size={16} /> 戻る
+              </button>
+            </div>
+            <div className="empty-detail">
+              <Sparkles size={28} className="muted" />
+              <p className="muted">メッセージ詳細を読み込み中…</p>
+            </div>
+          </div>
+        ) : selectedId && detailError ? (
+          <div className="detail-pane">
+            <div className="detail-header">
+              <button className="btn btn-ghost btn-sm mobile-only" onClick={() => onSelectMessage(null)}>
+                <ArrowLeft size={16} /> 戻る
+              </button>
+            </div>
+            <div className="empty-detail">
+              <AlertTriangle size={28} style={{ color: 'var(--warn)' }} />
+              <p>{detailError}</p>
+              {onRetryDetail && (
+                <button className="btn btn-primary btn-sm" onClick={onRetryDetail}>
+                  <RefreshCw size={14} /> 再試行
+                </button>
+              )}
+            </div>
+          </div>
+        ) : selectedMessage && selectedMessage.id === selectedId ? (
           <MessageDetail
             message={selectedMessage}
             projects={projects}
@@ -267,7 +317,7 @@ export const InboxView: React.FC<Props> = ({
         ) : (
           <div className="empty-detail desktop-only">
             <Sparkles size={32} className="muted" />
-            <p>連絡を選択すると、原文・重要理由・複数AIの統合結果を確認できます。</p>
+            <p>メッセージが選択されていません。左の一覧から連絡を選択してください。</p>
           </div>
         )}
       </div>
