@@ -44,16 +44,33 @@ export const App: React.FC = () => {
   const [consultBusy, setConsultBusy] = useState(false);
   const [needsLogin, setNeedsLogin] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const loadedCountRef = React.useRef(50);
+  const selectedIdRef = React.useRef<string | null>(null);
+  const activeThreadIdRef = React.useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  useEffect(() => {
+    activeThreadIdRef.current = activeThread?.id ?? null;
+  }, [activeThread?.id]);
+
+  // 絞り込み・タブ変更時は先頭50件へリセット
+  useEffect(() => {
+    loadedCountRef.current = 50;
+  }, [tab, connectorFilter, searchQuery]);
 
   const refreshAll = useCallback(async () => {
     try {
       setLoadError('');
       const m = await client.getMode();
       setMode(m);
+      const fetchLimit = Math.min(200, Math.max(50, loadedCountRef.current));
       const [meRes, connRes, msgRes, projRes, ruleRes, threadRes] = await Promise.all([
         client.getMe(),
         client.getConnectors(),
-        client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined, limit: 50, offset: 0 }),
+        client.getMessages({ tab, connectorId: connectorFilter || undefined, q: searchQuery || undefined, limit: fetchLimit, offset: 0 }),
         client.getProjects(false),
         client.getRules(),
         client.getThreads(),
@@ -69,17 +86,19 @@ export const App: React.FC = () => {
       setRules(ruleRes.rules);
       setThreads(threadRes.threads);
 
-      if (selectedId) {
+      const curSelectedId = selectedIdRef.current;
+      if (curSelectedId) {
         try {
-          const d = await client.getMessage(selectedId);
+          const d = await client.getMessage(curSelectedId);
           setSelectedDetail(d.message);
         } catch {
           setSelectedDetail(null);
         }
       }
-      if (activeThread) {
+      const curThreadId = activeThreadIdRef.current;
+      if (curThreadId) {
         try {
-          const td = await client.getThread(activeThread.id);
+          const td = await client.getThread(curThreadId);
           setActiveThread(td.thread);
         } catch {
           // ignore
@@ -97,7 +116,7 @@ export const App: React.FC = () => {
     } finally {
       setAuthChecking(false);
     }
-  }, [tab, connectorFilter, searchQuery, selectedId, activeThread?.id]);
+  }, [tab, connectorFilter, searchQuery]);
 
   useEffect(() => {
     refreshAll();
@@ -122,7 +141,9 @@ export const App: React.FC = () => {
       });
       setMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
-        return [...prev, ...res.messages.filter((m) => !seen.has(m.id))];
+        const merged = [...prev, ...res.messages.filter((m) => !seen.has(m.id))];
+        loadedCountRef.current = Math.max(loadedCountRef.current, merged.length);
+        return merged;
       });
       setTotalMessageCount(res.total_count ?? messages.length + res.messages.length);
     } finally {

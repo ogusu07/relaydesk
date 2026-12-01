@@ -740,3 +740,288 @@ test('A12: 51件の連絡を limit=50&offset=0 と offset=50 でページ送り�
   assert.equal(p2.messages.length, 1);
   assert.equal(p2.total_count, 51);
 });
+
+test('B01: 期限切れスヌーズに対する GET /api/messages の2件同時実行で UNIQUE 例外を出さず通知予約が1件のみ登録される', async () => {
+  const { sqliteDb, req } = createWorkerEnv();
+  await req('/api/me');
+  // Push購読を1件登録
+  await req('/api/push/subscribe', {
+    method: 'POST',
+    body: JSON.stringify({ endpoint: 'https://push.example.test/b01', keys: { p256dh: 'p', auth: 'a' } }),
+  });
+  const pastIso = new Date(Date.now() - 60_000).toISOString();
+  sqliteDb.prepare(
+    `INSERT INTO messages (id, user_id, connector_id, dedup_key, sender_name, conversation_name, body, capture_scope, occurred_at, ingested_at, content_version)
+     VALUES ('msg-b01', 'user-owner', 'conn-gmail-main', 'b01-k', 'S', 'C', 'body', 'full_body', ?, ?, 1)`
+  ).run(pastIso, pastIso);
+  sqliteDb.prepare(
+    `INSERT INTO message_states (message_id, user_id, status, snooze_until, version, updated_at)
+     VALUES ('msg-b01', 'user-owner', 'snoozed', ?, 1, ?)`
+  ).run(pastIso, pastIso);
+
+  const [r1, r2] = await Promise.all([req('/api/messages'), req('/api/messages')]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  const rows = sqliteDb.prepare("SELECT * FROM notification_schedules WHERE kind = 'snooze_wakeup' AND target_message_id = 'msg-b01'").all();
+  assert.equal(rows.length, 1);
+});
+
+test('B02: Gmail messages.get の404削除済みをスキップしてカーソル前進し、503時はdelayedへ遷移する', async () => {
+  let historyPhase = 1;
+  let transient503 = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const s = String(url);
+    if (s.includes('oauth2.googleapis.com/token')) {
+      return new Response(JSON.stringify({ access_token: 'tok-b02', expires_in: 3600 }));
+    }
+    if (s.includes('/gmail/v1/users/me/history')) {
+      if (historyPhase === 1) {
+        return new Response(
+          JSON.stringify({
+            historyId: '200',
+            history: [{ messagesAdded: [{ message: { id: 'g-good-1' } }, { message: { id: 'g-del-404' } }] }],
+          })
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          historyId: '300',
+          history: [{ messagesAdded: [{ message: { id: 'g-good-2' } }] }],
+        })
+      );
+    }
+    if (s.includes('/gmail/v1/users/me/messages/g-del-404')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (s.includes('/gmail/v1/users/me/messages/g-good-2') && transient503) {
+      return new Response('Service Unavailable', { status: 503 });
+    }
+    if (s.includes('/gmail/v1/users/me/messages/g-good-')) {
+      const id = s.includes('g-good-1') ? 'g-good-1' : 'g-good-2';
+      return new Response(
+        JSON.stringify({
+          id,
+          threadId: `th-${id}`,
+          internalDate: String(Date.now()),
+          snippet: `body-${id}`,
+          payload: {
+            headers: [
+              { name: 'From', value: 'sender@example.com' },
+              { name: 'Subject', value: `Sub-${id}` },
+            ],
+            body: { data: Buffer.from(`body-${id}`).toString('base64url') },
+          },
+        })
+      );
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const { sqliteDb, req } = createWorkerEnv({ GMAIL_CLIENT_ID: 'cid', GMAIL_CLIENT_SECRET: 'csec' });
+    await req('/api/me');
+    sqliteDb.prepare(
+      `UPDATE connectors SET status = 'running', cursor = '100', encrypted_credentials = ? WHERE id = 'conn-gmail-main'`
+    ).run(JSON.stringify({ refresh_token: 'rt-b02', access_token: 'tok-b02', expiry_date: Date.now() + 3600_000 }));
+
+    // 1回目: g-good-1 保存・g-del-404 をスキップしてカーソル200へ前進
+    const s1 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(s1.synced, 1);
+    assert.equal(s1.skippedDeleted, 1);
+    assert.equal(s1.remaining, 0);
+    const conn1 = sqliteDb.prepare("SELECT status, cursor FROM connectors WHERE id = 'conn-gmail-main'").get();
+    assert.equal(conn1.cursor, '200');
+    assert.equal(conn1.status, 'running');
+
+    // 2回目: 一時的503エラー時は delayed へ遷移（running のまま放置しない）
+    historyPhase = 2;
+    transient503 = true;
+    await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' });
+    const connErr = sqliteDb.prepare("SELECT status, status_reason, cursor FROM connectors WHERE id = 'conn-gmail-main'").get();
+    assert.equal(connErr.status, 'delayed');
+    assert.ok(connErr.status_reason.includes('一時失敗'));
+    assert.equal(connErr.cursor, '200');
+
+    // 3回目: 復旧後に g-good-2 を取得してカーソル300へ前進
+    transient503 = false;
+    const s3 = await (await req('/api/connectors/conn-gmail-main/sync', { method: 'POST' })).json();
+    assert.equal(s3.synced, 1);
+    const conn3 = sqliteDb.prepare("SELECT status, cursor FROM connectors WHERE id = 'conn-gmail-main'").get();
+    assert.equal(conn3.status, 'running');
+    assert.equal(conn3.cursor, '300');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('B03: OpenAI strict スキーマ準拠の task_candidate_id で複数タスクから対象のみ訂正し、未一致訂正も要確認として残す', async () => {
+  let stepIdx = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('openai.com')) {
+      const body = JSON.parse(init.body);
+      const schemaProps = body.response_format?.json_schema?.schema?.properties || {};
+      stepIdx += 1;
+      if (stepIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ important_candidate: true, importance_reason: 'r', needs_action: true, one_line_summary: 's', ambiguities: ['期限確認'] }) } }],
+            usage: { prompt_tokens: 200, completion_tokens: 80 },
+          })
+        );
+      }
+      if (stepIdx === 2) {
+        // organize スキーマに task_candidate_id が含まれていることを検証
+        assert.ok(schemaProps.suggested_tasks.items.required.includes('task_candidate_id'));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: '2件整理',
+                    requests: ['A', 'B'],
+                    deadlines: [],
+                    next_actions: [],
+                    reply_draft: '',
+                    decisions: [],
+                    suggested_tasks: [
+                      { task_candidate_id: 'tc-1', title: 'Task A', detail: '詳細A', assignee_type: 'human', assignee_label: '自分', due_iso_jst: '2027-01-01T18:00:00+09:00' },
+                      { task_candidate_id: 'tc-2', title: 'Task B', detail: '詳細B', assignee_type: 'human', assignee_label: '自分', due_iso_jst: '2027-01-05T18:00:00+09:00' },
+                    ],
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 300, completion_tokens: 150 },
+          })
+        );
+      }
+      // verify スキーマに task_candidate_id が含まれていることを検証（余分プロパティ target_title は返さない）
+      assert.ok(schemaProps.corrected_deadlines.items.required.includes('task_candidate_id'));
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  verified: false,
+                  issues: ['Task Aの期限訂正'],
+                  uncertain_items: [],
+                  corrected_deadlines: [
+                    { task_candidate_id: 'tc-1', raw_text: '1月2日', resolved_iso: '2027-01-02T18:00:00+09:00', needs_confirmation: false, reason: '原文は1/2' },
+                    { task_candidate_id: null, raw_text: '来週火曜', resolved_iso: null, needs_confirmation: true, reason: '対象タスク不明の期限候補' },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 250, completion_tokens: 120 },
+        })
+      );
+    }
+    return origFetch(url, init);
+  };
+  try {
+    const { sqliteDb, req } = createWorkerEnv({ AI: null, OPENAI_API_KEY: 'sk-b03' });
+    await req('/api/me');
+    sqliteDb.prepare('UPDATE users SET ai_third_party_consent = 1, job_budget_usd = 0.05, monthly_budget_usd = 10 WHERE id = ?').run('user-owner');
+
+    await req('/api/consult/threads', { method: 'POST', body: JSON.stringify({ title: 'B03', referenced_message_ids: [], initial_message: 'タスク2件を整理' }) });
+    const { tasks } = await (await req('/api/tasks')).json();
+    const taskA = tasks.find((t) => t.title === 'Task A');
+    const taskB = tasks.find((t) => t.title === 'Task B');
+    assert.equal(taskA.due_at, Date.parse('2027-01-02T18:00:00+09:00'));
+    assert.ok(taskA.detail.includes('【要確認】'));
+    assert.equal(taskB.due_at, Date.parse('2027-01-05T18:00:00+09:00'));
+    assert.ok(taskB.detail.includes('【要確認・未対応の確認指摘】'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('B04: Gemini/Claude に30,000文字入力しても送信長6000文字上限と出力900トークン上限が適用され予算を超過しない', async () => {
+  const captured = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const s = String(url);
+    const body = JSON.parse(init.body);
+    if (s.includes('generativelanguage.googleapis.com')) {
+      const promptText = body.contents?.[0]?.parts?.[0]?.text || '';
+      captured.push({ provider: 'gemini', promptLen: promptText.length, maxOut: body.generationConfig?.maxOutputTokens });
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ important_candidate: false, importance_reason: 'ok', needs_action: false, one_line_summary: 'ok', ambiguities: [] }) }] } }],
+          usageMetadata: { promptTokenCount: 2500, candidatesTokenCount: 300 },
+        })
+      );
+    }
+    if (s.includes('api.anthropic.com')) {
+      const promptText = body.messages?.[0]?.content || '';
+      captured.push({ provider: 'claude', promptLen: promptText.length, maxOut: body.max_tokens });
+      return new Response(
+        JSON.stringify({
+          content: [{ text: JSON.stringify({ summary: 's', requests: [], deadlines: [], next_actions: [], reply_draft: '', decisions: [], suggested_tasks: [] }) }],
+          usage: { input_tokens: 2000, output_tokens: 300 },
+        })
+      );
+    }
+    return origFetch(url, init);
+  };
+  try {
+    // 1. Gemini-only + 30,000文字入力
+    const { sqliteDb, req } = createWorkerEnv({ AI: null, GEMINI_API_KEY: 'gem-b04' });
+    await req('/api/me');
+    sqliteDb.prepare('UPDATE users SET ai_third_party_consent = 1, job_budget_usd = 0.006, monthly_budget_usd = 0.006 WHERE id = ?').run('user-owner');
+
+    const longText = 'あ'.repeat(30000);
+    const res = await (
+      await req('/api/consult/threads', {
+        method: 'POST',
+        body: JSON.stringify({ title: 'B04-Gemini', referenced_message_ids: [], initial_message: longText }),
+      })
+    ).json();
+    const gemCap = captured.find((c) => c.provider === 'gemini');
+    assert.ok(gemCap, 'Gemini API should be called');
+    assert.ok(gemCap.promptLen <= 6050, `Gemini prompt too long: ${gemCap.promptLen}`);
+    assert.equal(gemCap.maxOut, 900);
+    const u = sqliteDb.prepare('SELECT monthly_spend_usd, monthly_budget_usd FROM users WHERE id = ?').get('user-owner');
+    assert.ok(u.monthly_spend_usd <= u.monthly_budget_usd + 1e-9);
+    assert.ok(res.job.estimated_cost_usd <= 0.006 + 1e-9);
+
+    // 2. Claude-only + 30,000文字入力（organize 経路）
+    const envC = createWorkerEnv({ AI: null, GEMINI_API_KEY: 'gem-b04', ANTHROPIC_API_KEY: 'ant-b04' });
+    await envC.req('/api/me');
+    envC.sqliteDb.prepare('UPDATE users SET ai_third_party_consent = 1, job_budget_usd = 0.05, monthly_budget_usd = 10 WHERE id = ?').run('user-owner');
+    // Gemini を organize で失敗させず、connector 許可を gemini+claude にして Claude 単体も直接確認するため、triage は gemini(needs_action=true)→organize は claude のみを許可するのは難しいので Gemini のみで organize=false ではなく、
+    // ここでは Gemini の triage が needs_action=true を返し、organize で Gemini を 500 失敗させて Claude にフォールバックさせる
+    let callCount = 0;
+    const prevMock = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes('generativelanguage.googleapis.com')) {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ important_candidate: false, importance_reason: 'ok', needs_action: true, one_line_summary: 'ok', ambiguities: [] }) }] } }],
+              usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 100 },
+            })
+          );
+        }
+        return new Response('Temporary error', { status: 500 });
+      }
+      return prevMock(url, init);
+    };
+    await envC.req('/api/consult/threads', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'B04-Claude', referenced_message_ids: [], initial_message: longText }),
+    });
+    const claudeCap = captured.find((c) => c.provider === 'claude');
+    assert.ok(claudeCap, 'Claude API should be called');
+    assert.ok(claudeCap.promptLen <= 6050, `Claude prompt too long: ${claudeCap.promptLen}`);
+    assert.equal(claudeCap.maxOut, 900);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

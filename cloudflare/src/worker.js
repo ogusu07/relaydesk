@@ -176,17 +176,15 @@ async function enqueuePushEvent(env, { eventId, kind, targetMessageId }) {
 
   for (const sub of subs) {
     const eventKey = `${eventId}::${sub.endpoint}`;
-    const existing = await env.DB.prepare('SELECT id FROM notification_schedules WHERE event_key = ?').bind(eventKey).first();
-    if (existing) continue;
-
     const scheduleId = `notif-${crypto.randomUUID().slice(0, 12)}`;
-    await env.DB.prepare(
-      `INSERT INTO notification_schedules (id, user_id, event_key, subscription_endpoint, kind, target_message_id, scheduled_at, status, retry_count)
+    // B01: 同時閲覧・Cron競合でも UNIQUE 制約例外を起こさない冪等 INSERT OR IGNORE
+    const res = await env.DB.prepare(
+      `INSERT OR IGNORE INTO notification_schedules (id, user_id, event_key, subscription_endpoint, kind, target_message_id, scheduled_at, status, retry_count)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0)`
     )
       .bind(scheduleId, OWNER_ID, eventKey, sub.endpoint, kind, targetMessageId || null, now)
       .run();
-    queued += 1;
+    if (Number(res?.meta?.changes || 0) > 0) queued += 1;
   }
   return queued;
 }
@@ -1115,36 +1113,50 @@ async function runConsultTurn(env, threadId, content) {
   const orgDeadlines = job?.summary?.organize?.deadlines || [];
   const nowMs = Date.now();
 
+  const matchedCorrectionSet = new Set();
   const findMatchingCorrection = (st) => {
     for (const cd of correctedDeadlines) {
+      if (cd.task_candidate_id && st.task_candidate_id && cd.task_candidate_id === st.task_candidate_id) {
+        matchedCorrectionSet.add(cd);
+        return cd;
+      }
       if (cd.target_title && (cd.target_title === st.title || st.title.includes(cd.target_title) || cd.target_title.includes(st.title))) {
+        matchedCorrectionSet.add(cd);
         return cd;
       }
       if (st.due_iso_jst && cd.original_iso && cd.original_iso === st.due_iso_jst) {
+        matchedCorrectionSet.add(cd);
         return cd;
       }
     }
-    // 1件のタスクに対して1件の訂正があるときのみ単一対応、複数タスクで識別子がない場合は流用しない
     if (suggested.length === 1 && correctedDeadlines.length === 1) {
+      matchedCorrectionSet.add(correctedDeadlines[0]);
       return correctedDeadlines[0];
     }
-    // 整理案のdeadlinesと日付一致するタスクが1つだけなら対応付け
     for (const cd of correctedDeadlines) {
       const matchedOrg = orgDeadlines.find((od) => od.resolved_iso === st.due_iso_jst);
       if (matchedOrg && cd.reason && cd.reason.includes(matchedOrg.raw_text)) {
+        matchedCorrectionSet.add(cd);
         return cd;
       }
     }
     return null;
   };
 
-  for (let i = 0; i < Math.min(suggested.length, 6); i++) {
-    const st = suggested[i];
+  // 先に各タスクの対応付けを確定し、未対応の訂正候補が黙って失われないように把握する
+  const taskCorrs = suggested.slice(0, 6).map((st) => ({ st, corr: findMatchingCorrection(st) }));
+  const unmatchedCorrections = correctedDeadlines.filter((cd) => !matchedCorrectionSet.has(cd));
+  const unmatchedNote =
+    unmatchedCorrections.length > 0
+      ? `【要確認・未対応の確認指摘】${unmatchedCorrections.map((u) => `${u.raw_text || u.resolved_iso} (${u.reason || '対象要確認'})`).join(' / ')}`
+      : '';
+
+  for (let i = 0; i < taskCorrs.length; i++) {
+    const { st, corr } = taskCorrs[i];
     if (!st.title) continue;
     let dueAt = null;
     let detail = st.detail || '';
 
-    const corr = findMatchingCorrection(st);
     if (corr) {
       const corrNote = `確認モデル訂正候補: ${corr.resolved_iso || corr.raw_text || '未確定'} (${corr.reason || '要確認'})`;
       detail = [detail, `【要確認】整理案期限: ${st.due_iso_jst || 'なし'}`, corrNote].filter(Boolean).join('\n');
@@ -1157,9 +1169,13 @@ async function runConsultTurn(env, threadId, content) {
     } else if (st.due_iso_jst) {
       const parsed = Date.parse(st.due_iso_jst);
       if (!Number.isNaN(parsed)) dueAt = parsed;
-      if (verifyFlagged && correctedDeadlines.length === 0) {
+      if (unmatchedNote) {
+        detail = [detail, unmatchedNote].filter(Boolean).join('\n');
+      } else if (verifyFlagged && correctedDeadlines.length === 0) {
         detail = [detail, `【要確認】${(verify?.issues || []).join(' / ')}`].filter(Boolean).join('\n');
       }
+    } else if (unmatchedNote) {
+      detail = [detail, unmatchedNote].filter(Boolean).join('\n');
     }
 
     const taskId = `task-${crypto.randomUUID().slice(0, 10)}`;

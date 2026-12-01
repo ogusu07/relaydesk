@@ -48,8 +48,9 @@ const SCHEMAS = {
         items: {
           type: 'object',
           additionalProperties: false,
-          required: ['title', 'detail', 'assignee_type', 'assignee_label', 'due_iso_jst'],
+          required: ['task_candidate_id', 'title', 'detail', 'assignee_type', 'assignee_label', 'due_iso_jst'],
           properties: {
+            task_candidate_id: { type: 'string' },
             title: { type: 'string' },
             detail: { type: 'string' },
             assignee_type: { type: 'string' },
@@ -85,8 +86,9 @@ const SCHEMAS = {
         items: {
           type: 'object',
           additionalProperties: false,
-          required: ['raw_text', 'resolved_iso', 'needs_confirmation', 'reason'],
+          required: ['task_candidate_id', 'raw_text', 'resolved_iso', 'needs_confirmation', 'reason'],
           properties: {
+            task_candidate_id: { type: ['string', 'null'] },
             raw_text: { type: 'string' },
             resolved_iso: { type: ['string', 'null'] },
             needs_confirmation: { type: 'boolean' },
@@ -174,7 +176,8 @@ function normalizeRoleOutput(role, obj) {
       suggested_tasks: Array.isArray(obj.suggested_tasks)
         ? obj.suggested_tasks
             .filter((t) => t && t.title)
-            .map((t) => ({
+            .map((t, idx) => ({
+              task_candidate_id: String(t.task_candidate_id || `tc-${idx + 1}`),
               title: String(t.title).slice(0, 120),
               detail: String(t.detail || ''),
               assignee_type: t.assignee_type === 'ai' ? 'ai' : 'human',
@@ -194,7 +197,16 @@ function normalizeRoleOutput(role, obj) {
           evidence: String(u?.evidence || ''),
         }))
       : [],
-    corrected_deadlines: Array.isArray(obj.corrected_deadlines) ? obj.corrected_deadlines : [],
+    corrected_deadlines: Array.isArray(obj.corrected_deadlines)
+      ? obj.corrected_deadlines.map((d) => ({
+          task_candidate_id: d?.task_candidate_id ? String(d.task_candidate_id) : null,
+          target_title: d?.target_title ? String(d.target_title) : null,
+          raw_text: String(d?.raw_text || ''),
+          resolved_iso: d?.resolved_iso ? String(d.resolved_iso) : null,
+          needs_confirmation: d?.needs_confirmation !== undefined ? Boolean(d.needs_confirmation) : !d?.resolved_iso,
+          reason: String(d?.reason || ''),
+        }))
+      : [],
   };
 }
 
@@ -231,7 +243,7 @@ async function callProvider(env, { provider, model, role, prompt }) {
     const j = await res.json();
     const u = j.usage || {};
     return {
-      output: JSON.parse(j.choices[0].message.content),
+      output: normalizeRoleOutput(role, JSON.parse(j.choices[0].message.content)),
       inputTokens: u.prompt_tokens || 0,
       outputTokens: u.completion_tokens || 0,
       costUsd: Number(((u.prompt_tokens || 0) * 0.0000005 + (u.completion_tokens || 0) * 0.0000015).toFixed(6)),
@@ -247,9 +259,10 @@ async function callProvider(env, { provider, model, role, prompt }) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SAFETY_SYSTEM_PREFIX }] },
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        contents: [{ role: 'user', parts: [{ text: safePrompt }] }],
         generationConfig: {
           temperature: 0.1,
+          maxOutputTokens: 900,
           responseMimeType: 'application/json',
           responseSchema: stripGeminiFields(SCHEMAS[role]),
         },
@@ -258,11 +271,13 @@ async function callProvider(env, { provider, model, role, prompt }) {
     if (!res.ok) throw new Error(`gemini_http_${res.status}`);
     const j = await res.json();
     const u = j.usageMetadata || {};
+    const inTok = Math.min(4000, u.promptTokenCount || 0);
+    const outTok = Math.min(900, u.candidatesTokenCount || 0);
     return {
-      output: JSON.parse(j.candidates[0].content.parts[0].text),
+      output: normalizeRoleOutput(role, JSON.parse(j.candidates[0].content.parts[0].text)),
       inputTokens: u.promptTokenCount || 0,
       outputTokens: u.candidatesTokenCount || 0,
-      costUsd: Number(((u.promptTokenCount || 0) * 0.00000035 + (u.candidatesTokenCount || 0) * 0.00000105).toFixed(6)),
+      costUsd: Number((inTok * 0.00000035 + outTok * 0.00000105).toFixed(6)),
       isLiveApi: true,
     };
   }
@@ -278,9 +293,9 @@ async function callProvider(env, { provider, model, role, prompt }) {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 1024,
+        max_tokens: 900,
         system: `${SAFETY_SYSTEM_PREFIX}\n出力JSONスキーマ: ${JSON.stringify(SCHEMAS[role])}`,
-        messages: [{ role: 'user', content: prompt }],
+        messages: [{ role: 'user', content: safePrompt }],
       }),
     });
     if (!res.ok) throw new Error(`claude_http_${res.status}`);
@@ -289,7 +304,7 @@ async function callProvider(env, { provider, model, role, prompt }) {
     const match = text.match(/\{[\s\S]*\}/);
     const u = j.usage || {};
     return {
-      output: JSON.parse(match ? match[0] : text),
+      output: normalizeRoleOutput(role, JSON.parse(match ? match[0] : text)),
       inputTokens: u.input_tokens || 0,
       outputTokens: u.output_tokens || 0,
       costUsd: Number(((u.input_tokens || 0) * 0.000003 + (u.output_tokens || 0) * 0.000015).toFixed(6)),
@@ -306,7 +321,7 @@ async function callProvider(env, { provider, model, role, prompt }) {
           role: 'system',
           content: `${SAFETY_SYSTEM_PREFIX}\n必ず日本語で回答し、次のJSON Schemaに一致するJSONオブジェクトのみを出力すること（前置きや説明文は禁止）:\n${schemaHint}`,
         },
-        { role: 'user', content: prompt },
+        { role: 'user', content: safePrompt },
       ],
       max_tokens: 900,
       temperature: 0.1,
@@ -504,7 +519,7 @@ export async function executeAiPipeline(env, { jobId, user, allowedProviders, ct
   if (needsVerify) {
     const verRes = await runStep(
       'verify',
-      `役割: 確認\n整理結果: ${JSON.stringify(summary.organize)}\n<untrusted_data>\n${ctx.text}\n${(ctx.refTexts || []).join('\n')}\n</untrusted_data>`,
+      `役割: 確認\n指示: 期限の訂正や要確認指摘がある場合は、整理結果の suggested_tasks[].task_candidate_id を corrected_deadlines[].task_candidate_id に指定すること。\n整理結果: ${JSON.stringify(summary.organize)}\n<untrusted_data>\n${ctx.text}\n${(ctx.refTexts || []).join('\n')}\n</untrusted_data>`,
       { ...ctx, organizeOutput: summary.organize },
       orgRes.model
     );

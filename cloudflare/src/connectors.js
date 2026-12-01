@@ -386,6 +386,7 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
       .all();
 
     let synced = 0;
+    let skippedDeleted = 0;
     let hadFetchError = false;
     let initialBaselineCursor = null;
 
@@ -403,6 +404,20 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
       const dRes = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${mid}?format=full`, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
+      if (dRes.status === 401 || dRes.status === 403) {
+        await env.DB.prepare(`UPDATE connectors SET status = 'reconnect_required', status_reason = 'Gmailのアクセス権限が失効しました。再接続してください。', updated_at = ? WHERE id = ?`)
+          .bind(now, connectorId)
+          .run();
+        return { synced, skippedDeleted, error: 'reconnect_required' };
+      }
+      // B02: 404/410 は削除済み・取得不能確定としてキューから退避し、後続の差分同期を止めない
+      if (dRes.status === 404 || dRes.status === 410) {
+        await env.DB.prepare('DELETE FROM gmail_sync_queue WHERE connector_id = ? AND external_message_id = ?')
+          .bind(connectorId, mid)
+          .run();
+        skippedDeleted += 1;
+        continue;
+      }
       if (!dRes.ok) {
         hadFetchError = true;
         continue;
@@ -467,21 +482,28 @@ export async function syncGmailInWorker(env, connectorId, { evaluateRules, runAi
     const fullyCompleted = !pageToken && remCount === 0 && !hadFetchError;
     const finalCursor = fullyCompleted ? (candidateCursor || initialBaselineCursor || conn.cursor) : conn.cursor;
 
+    const nextStatus = hadFetchError ? 'delayed' : 'running';
+    const nextReason = hadFetchError
+      ? '一部メールの取得が一時失敗したため次回再試行します'
+      : skippedDeleted > 0
+        ? `削除済み等の取得不能メール ${skippedDeleted}件をスキップして同期継続しました`
+        : '';
+
     await env.DB.prepare(
       `UPDATE connectors
        SET last_sync_at = ?,
            cursor = COALESCE(?, cursor),
            sync_page_token = ?,
            sync_candidate_cursor = ?,
-           status = 'running',
-           status_reason = '',
+           status = ?,
+           status_reason = ?,
            updated_at = ?
        WHERE id = ?`
     )
-      .bind(now, finalCursor, fullyCompleted ? null : pageToken, fullyCompleted ? null : candidateCursor, now, connectorId)
+      .bind(now, finalCursor, fullyCompleted ? null : pageToken, fullyCompleted ? null : candidateCursor, nextStatus, nextReason, now, connectorId)
       .run();
 
-    return { synced, remaining: remCount, hasMorePages: Boolean(pageToken) };
+    return { synced, skippedDeleted, remaining: remCount, hasMorePages: Boolean(pageToken) };
   } finally {
     await env.DB.prepare('UPDATE connectors SET sync_in_progress_until = 0 WHERE id = ?').bind(connectorId).run();
   }

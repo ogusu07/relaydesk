@@ -171,6 +171,32 @@ body::before {
   border-color: var(--border);
 }
 
+/* ホバーおよびキーボードフォーカス時に名称を表示 */
+.nav-btn::after {
+  content: attr(aria-label);
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  background: #121827;
+  color: var(--text);
+  border: 1px solid var(--border-hover);
+  padding: 4px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--transition);
+  z-index: 40;
+  box-shadow: var(--shadow);
+}
+.nav-btn:hover::after,
+.nav-btn:focus-visible::after {
+  opacity: 1;
+}
+
 .nav-btn.active {
   background: var(--primary);
   color: #FFFFFF;
@@ -1264,6 +1290,14 @@ code {
 
 /* Mobile / iPhone Responsive */
 @media (max-width: 900px) {
+  .app-shell {
+    flex-direction: column;
+  }
+  .main-content {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+  }
   .side-nav, .desktop-only {
     display: none;
   }
@@ -1278,10 +1312,13 @@ code {
     background: rgba(12, 16, 28, 0.88);
     backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
   }
   .mobile-bottom-nav {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
+    width: 100%;
+    flex-shrink: 0;
     background: rgba(12, 16, 28, 0.94);
     backdrop-filter: blur(16px);
     border-top: 1px solid var(--border);
