@@ -449,7 +449,7 @@ export const ProjectsView: React.FC<Props> = ({ projects, onRefreshProjects, onO
 
                 {/* AI提案の承認待ちタスク */}
                 {pendingTasks.length > 0 && (
-                  <section className="card" style={{ borderColor: '#f59e0b', background: '#fffbeb' }}>
+                  <section className="card pending-ai-card">
                     <div className="row-gap">
                       <Sparkles size={16} className="star-icon" />
                       <h4 style={{ margin: 0 }}>AI提案タスク（承認待ち {pendingTasks.length}件）</h4>

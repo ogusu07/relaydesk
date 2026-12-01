@@ -86,10 +86,26 @@ export const InboxView: React.FC<Props> = ({
 }) => {
   const stoppedConns = connectors.filter((c) => c.status === 'stopped' || c.status === 'delayed' || c.status === 'reconnect_required');
   const gapConns = connectors.filter((c) => c.gap_start_at && c.gap_end_at && c.status === 'running');
+  const importantNow = messages.filter((m) => m.effective_important && m.user_status !== 'done').length;
+  const actionNow = messages.filter((m) => m.user_status === 'action_required').length;
 
   return (
     <div className={`inbox-layout ${selectedMessage ? 'has-selection' : ''}`}>
       <div className="list-pane">
+        <div className="kpi-strip">
+          <div className="kpi-tile">
+            <span className="kpi-value">{importantNow}</span>
+            <span className="kpi-label">重要</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-value">{actionNow}</span>
+            <span className="kpi-label">要対応</span>
+          </div>
+          <div className="kpi-tile">
+            <span className="kpi-value">{totalCount ?? messages.length}</span>
+            <span className="kpi-label">総連絡</span>
+          </div>
+        </div>
         {stoppedConns.length > 0 && (
           <div className="status-alert-bar">
             <AlertTriangle size={15} />

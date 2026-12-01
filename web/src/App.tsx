@@ -222,44 +222,64 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      <aside className="side-nav">
-        <div className="brand">
+      <aside className="side-nav" aria-label="メインナビゲーション">
+        <div className="brand-slim" title={mode === 'demo' ? 'RelayDesk (デモモード)' : 'RelayDesk (Cloudflare 本番接続中)'}>
           <div className="brand-icon">
-            <Sparkles size={18} />
+            <Sparkles size={19} strokeWidth={1.7} />
           </div>
-          <div>
-            <div className="brand-name">RelayDesk</div>
-            <div className="brand-sub">{mode === 'demo' ? 'デモモード' : 'Cloudflare 本番接続中'}</div>
-          </div>
+          <span className={`status-dot ${mode === 'demo' ? 'demo' : ''}`} />
         </div>
 
         <nav className="nav-links">
-          <button className={`nav-btn ${nav === 'inbox' ? 'active' : ''}`} onClick={() => setNav('inbox')}>
-            <Inbox size={18} />
-            <span>受信箱</span>
-            {importantCount > 0 && <span className="nav-count">{importantCount}</span>}
+          <button
+            className={`nav-btn ${nav === 'inbox' ? 'active' : ''}`}
+            onClick={() => setNav('inbox')}
+            title="受信箱"
+            aria-label="受信箱"
+          >
+            <Inbox size={20} strokeWidth={1.6} />
+            {importantCount > 0 && <span className="nav-badge-dot">{importantCount}</span>}
           </button>
-          <button className={`nav-btn ${nav === 'projects' ? 'active' : ''}`} onClick={() => setNav('projects')}>
-            <FolderKanban size={18} />
-            <span>プロジェクト</span>
-            {projects.length > 0 && <span className="nav-count" style={{ background: '#334155', color: '#e2e8f0' }}>{projects.length}</span>}
+          <button
+            className={`nav-btn ${nav === 'projects' ? 'active' : ''}`}
+            onClick={() => setNav('projects')}
+            title="プロジェクト"
+            aria-label="プロジェクト"
+          >
+            <FolderKanban size={20} strokeWidth={1.6} />
+            {projects.length > 0 && (
+              <span className="nav-badge-dot" style={{ background: '#60A5FA', color: '#080A12' }}>
+                {projects.length}
+              </span>
+            )}
           </button>
-          <button className={`nav-btn ${nav === 'consult' ? 'active' : ''}`} onClick={() => setNav('consult')}>
-            <MessageSquareText size={18} />
-            <span>AIに相談</span>
+          <button
+            className={`nav-btn ${nav === 'consult' ? 'active' : ''}`}
+            onClick={() => setNav('consult')}
+            title="AIに相談"
+            aria-label="AIに相談"
+          >
+            <MessageSquareText size={20} strokeWidth={1.6} />
           </button>
-          <button className={`nav-btn ${nav === 'settings' ? 'active' : ''}`} onClick={() => setNav('settings')}>
-            <Settings size={18} />
-            <span>連携設定</span>
+          <button
+            className={`nav-btn ${nav === 'settings' ? 'active' : ''}`}
+            onClick={() => setNav('settings')}
+            title="連携設定"
+            aria-label="連携設定"
+          >
+            <Settings size={20} strokeWidth={1.6} />
           </button>
         </nav>
 
-        <div className="side-footer tiny muted">
-          <div>Windows 11 & iPhone PWA</div>
-          <div>返信は元アプリから本人が実行</div>
+        <div className="side-footer">
           {mode === 'live' && (
-            <button className="btn btn-ghost btn-sm" style={{ marginTop: 8, color: '#94a3b8', paddingLeft: 0 }} onClick={handleLogout}>
-              <LogOut size={13} /> ログアウト
+            <button
+              className="nav-btn"
+              onClick={handleLogout}
+              title="ログアウト"
+              aria-label="ログアウト"
+            >
+              <LogOut size={18} strokeWidth={1.6} />
             </button>
           )}
         </div>
