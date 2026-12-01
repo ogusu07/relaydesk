@@ -106,19 +106,29 @@ export const InboxView: React.FC<Props> = ({
             <span className="kpi-label">総連絡</span>
           </div>
         </div>
-        {stoppedConns.length > 0 && (
-          <div className="status-alert-bar">
-            <AlertTriangle size={15} />
-            <div className="small">
-              {stoppedConns.map((c) => (
-                <div key={c.id}>
-                  <strong>{c.account_label}</strong> ({c.status === 'stopped' ? '停止中' : c.status === 'delayed' ? '遅延' : '要再接続'}):{' '}
-                  {c.status_reason || '取得が途切れている可能性があります。他の連携は利用可能です。'}
-                </div>
-              ))}
+        {stoppedConns.length > 0 && (() => {
+          const winStopped = stoppedConns.filter((c) => c.ingest_method === 'windows_os_notification');
+          const otherStopped = stoppedConns.filter((c) => c.ingest_method !== 'windows_os_notification');
+          return (
+            <div className="status-alert-bar">
+              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div className="tiny" style={{ lineHeight: 1.5 }}>
+                {winStopped.length > 0 && (
+                  <div>
+                    <strong>Windows常駐停止中</strong>（{winStopped.map((c) => PROVIDER_SHORT[c.provider] || c.provider).join('・')}）
+                    — PC停止またはリスナー未起動。Gmailは継続同期します。
+                  </div>
+                )}
+                {otherStopped.map((c) => (
+                  <div key={c.id}>
+                    <strong>{c.account_label}</strong> ({c.status === 'delayed' ? '遅延' : c.status === 'reconnect_required' ? '要再接続' : '停止'}):{' '}
+                    {c.status_reason || '取得が途切れています'}
+                  </div>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {gapConns.length > 0 && (
           <div className="info-banner small">

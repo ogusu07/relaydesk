@@ -212,8 +212,11 @@ body::before {
   overflow: hidden;
 }
 
-.mobile-header, .mobile-bottom-nav, .mobile-only {
+.mobile-header, .mobile-bottom-nav {
   display: none;
+}
+.mobile-only {
+  display: none !important;
 }
 
 /* KPI 数字（大きく細いウェイト） */
@@ -1265,7 +1268,7 @@ code {
     display: none;
   }
   .mobile-only {
-    display: inline-flex;
+    display: inline-flex !important;
   }
   .mobile-header {
     display: flex;
